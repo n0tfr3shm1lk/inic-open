@@ -2,6 +2,10 @@
 #include "proto.h"
 #include "inic_image.h"
 
+#ifndef INIC_FW_NAME
+#define INIC_FW_NAME "inic-open"
+#endif
+
 /*
  * Hardware transport hooks. The board port (Ethernet/RGMII on the iNIC side)
  * provides these functions. The weak defaults only let the generic firmware
@@ -33,11 +37,19 @@ int main(void)
 	static struct inic_proto proto;
 
 	inic_arch_init();
-	inic_proto_init(&proto, "inic-open", inic_arch_send, (void *)0);
-	inic_proto_log(&proto, "inic-open debug firmware started\n");
+	inic_proto_init(&proto, INIC_FW_NAME, inic_arch_send, (void *)0);
+	inic_proto_log(&proto, INIC_FW_NAME " firmware started\n");
 
-	for (;;)
+	for (;;) {
 		inic_arch_poll(&proto);
+		if (proto.jump_entry) {
+			void (*entry)(void) = (void (*)(void))proto.jump_entry;
+
+			proto.jump_entry = 0;
+			__asm__ __volatile__("sync" ::: "memory");
+			entry();
+		}
+	}
 
 	return 0;
 }

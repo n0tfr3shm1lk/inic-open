@@ -62,5 +62,25 @@ Boot ROM завантажує сирий образ за фіксованою а
 `tools/inic_bootimg.py` додає цей заголовок до `firmware.raw.bin`.
 `firmware/build/firmware.bootrom.bin` містить і сам образ, і заголовок;
 драйвер `inic_dbg` перевіряє magic/розмір і заливає його через Boot ROM.
-Контейнер `INICIMG1` залишається для наступного етапу — розпакування вже
-в самому адаптері.
+
+## Другий етап
+
+Після старту першого етапу драйвер може передати образ `INICIMG1`
+протоколом `IMG_START`/`IMG_DATA`/`IMG_END`. Прошивка зберігає стиснений
+образ у своєму буфері, перевіряє та розпаковує його в RAM адаптера
+за `load_addr` і переходить на `entry`.
+
+Другий етап збирається з іншою базовою адресою (наприклад `0x80200000`),
+щоб не перекривати перший етап (`0x80001000`):
+
+```sh
+make -C firmware BUILD_DIR=build/stage2 LOAD_ADDR=0x80200000 \
+    FW_NAME=inic-open-s2
+# результат: firmware/build/stage2/firmware.img
+```
+
+Драйвер завантажує його параметром `image=...` після Boot ROM-образу:
+
+```sh
+insmod inic_dbg.ko firmware=/tmp/stage1.bin image=/tmp/stage2.img
+```

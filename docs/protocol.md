@@ -36,6 +36,9 @@ struct inic_frame_hdr {
 | `MEM_READ` (5) | драйвер → прошивка | `struct inic_mem_req` (поки не реалізовано) |
 | `MEM_WRITE` (6) | драйвер → прошивка | `struct inic_mem_req` + дані (поки не реалізовано) |
 | `RESET` (7) | драйвер → прошивка | немає (поки не реалізовано) |
+| `IMG_START` (8) | драйвер → прошивка | `struct inic_img_start` |
+| `IMG_DATA` (9) | драйвер → прошивка | `struct inic_img_chunk` + дані |
+| `IMG_END` (10) | драйвер → прошивка | немає |
 
 `HELLO` повертає:
 
@@ -46,6 +49,34 @@ struct inic_hello {
     u32 features;      // INIC_FEAT_*
 };
 ```
+
+## Другий етап завантаження (IMG_*)
+
+Прошивка першого етапу може прийняти образ `INICIMG1`, розпакувати його
+в RAM адаптера та перейти на адресу `entry`.
+
+1. `IMG_START`: payload — `struct inic_img_start { u32 total_len; }`.
+   Відповідь — `struct inic_img_start_rsp { u32 total_len; u32 max_len; s32 status; }`.
+2. `IMG_DATA`: payload — `struct inic_img_chunk { u32 offset; u32 len; }`,
+   далі `len` байтів даних (не більше `INIC_MAX_PAYLOAD - 8`).
+   Відповідь — `struct inic_img_ack { u32 offset; u32 len; s32 status; }`.
+   Повтор уже прийнятого блоку дозволений.
+3. `IMG_END`: payload відсутній. Прошивка перевіряє `INICIMG1`,
+   розпаковує образ у `load_addr` (діапазон `INIC_IMG_LOAD_MIN`..`INIC_IMG_LOAD_MAX`)
+   і відповідає `struct inic_img_result`:
+
+```c
+struct inic_img_result {
+    s32 status;
+    u32 entry;
+    u32 load_addr;
+    u32 raw_size;
+    u32 raw_crc32;
+};
+```
+
+Якщо `status == 0`, прошивка після відправки відповіді переходить на `entry`.
+Буфер першого етапу вміщує `INIC_IMG_STAGE_MAX` (128 КіБ) стисненого образу.
 
 ## Приклад обміну
 

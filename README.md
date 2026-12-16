@@ -65,7 +65,18 @@ make tools
 - `reset_gpio` — лінія скидання iNIC (типово `533`, тобто GPIO 21 на VR9);
 - `firmware` — шлях до Boot ROM-образу; якщо задано, модуль при завантаженні
   скидає iNIC, чекає `BOOT_NOTIFY`, заливає образ частинами по 1024 байти
-  (з ACK і повтором) і надсилає `BOOT_STARTUP`.
+  (з ACK і повтором) і надсилає `BOOT_STARTUP`;
+- `image` — необов’язковий образ `INICIMG1`; після старту першого етапу модуль
+  передає його протоколом `IMG_START`/`IMG_DATA`/`IMG_END`, прошивка
+  розпаковує образ у RAM адаптера й переходить на `entry`.
+
+Другий етап з іншою базовою адресою:
+
+```sh
+make -C firmware BUILD_DIR=build/stage2 LOAD_ADDR=0x80200000 \
+    FW_NAME=inic-open-s2
+insmod /tmp/inic_dbg.ko firmware=/tmp/stage1.bin image=/tmp/stage2.img
+```
 
 ```sh
 make -C driver KDIR=/шлях/до/linux-6.12.112
@@ -103,6 +114,4 @@ $CC -static -O2 -o inic_boot tools/inic_boot.c
 ## Далі
 
 1. Драйвер Wi‑Fi і реалізація 802.11 у прошивці (MLME, радіо, сканування).
-2. Використання `INICIMG1` як другого етапу: завантажувач у прошивці
-   розпаковує образ в адаптері (зараз перший етап іде сирим Boot ROM-образом).
-3. Інтеграція в стандартний OpenWrt (`/etc/config/wireless`, netifd, LuCI).
+2. Інтеграція в стандартний OpenWrt (`/etc/config/wireless`, netifd, LuCI).

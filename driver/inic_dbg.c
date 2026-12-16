@@ -47,6 +47,10 @@ static char *firmware;
 module_param(firmware, charp, 0444);
 MODULE_PARM_DESC(firmware, "Optional Boot ROM firmware file to upload at load time");
 
+static char *image;
+module_param(image, charp, 0444);
+MODULE_PARM_DESC(image, "Optional INICIMG1 second-stage image to load over the protocol");
+
 static struct net_device *inic_dev;
 static struct packet_type inic_ptype;
 static DEFINE_MUTEX(inic_tx_lock);
@@ -55,6 +59,23 @@ static atomic_t rx_frames = ATOMIC_INIT(0);
 static atomic_t rx_dropped = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(rx_wait);
 static struct sk_buff_head rx_queue;
+
+/*
+ * Synchronous request/response slot. When internal requests are active,
+ * matching responses are captured here instead of being queued for
+ * /dev/inic_dbg.
+ */
+struct inic_rsp_slot {
+	bool active;
+	u8 type;
+	u32 seq;
+	bool valid;
+	u32 len;
+	u8 data[INIC_MAX_PAYLOAD];
+};
+static struct inic_rsp_slot rsp_slot;
+static DEFINE_SPINLOCK(rsp_lock);
+static DECLARE_WAIT_QUEUE_HEAD(rsp_wait);
 
 static int inic_send_msg(inic_u8 type, inic_u16 flags, inic_u32 seq,
 			 const void *payload, inic_u32 len)
@@ -108,6 +129,52 @@ static int inic_send_msg(inic_u8 type, inic_u16 flags, inic_u32 seq,
 	return 0;
 }
 
+static int inic_request(u8 type, const void *req, u32 req_len,
+			void *rsp, u32 *rsp_len, int timeout_ms)
+{
+	unsigned long irq;
+	u32 seq = (u32)atomic_inc_return(&tx_seq);
+	long left;
+	int rc;
+
+	spin_lock_irqsave(&rsp_lock, irq);
+	rsp_slot.active = true;
+	rsp_slot.type = type;
+	rsp_slot.seq = seq;
+	rsp_slot.valid = false;
+	rsp_slot.len = 0;
+	spin_unlock_irqrestore(&rsp_lock, irq);
+
+	rc = inic_send_msg(type, INIC_F_REQ, seq, req, req_len);
+	if (rc)
+		goto out;
+	left = wait_event_interruptible_timeout(rsp_wait,
+						READ_ONCE(rsp_slot.valid),
+						msecs_to_jiffies(timeout_ms));
+	if (left == 0) {
+		rc = -ETIMEDOUT;
+	} else if (left < 0) {
+		rc = -EINTR;
+	} else {
+		spin_lock_irqsave(&rsp_lock, irq);
+		if (rsp_slot.valid) {
+			*rsp_len = rsp_slot.len;
+			if (rsp_slot.len)
+				memcpy(rsp, rsp_slot.data, rsp_slot.len);
+			rc = 0;
+		} else {
+			rc = -EIO;
+		}
+		spin_unlock_irqrestore(&rsp_lock, irq);
+	}
+out:
+	spin_lock_irqsave(&rsp_lock, irq);
+	rsp_slot.active = false;
+	rsp_slot.valid = false;
+	spin_unlock_irqrestore(&rsp_lock, irq);
+	return rc;
+}
+
 static int inic_rx(struct sk_buff *skb, struct net_device *dev,
 		   struct packet_type *pt, struct net_device *orig_dev)
 {
@@ -151,6 +218,27 @@ static int inic_rx(struct sk_buff *skb, struct net_device *dev,
 	/* Requests sent by the host are not interesting to the user. */
 	if (flags & INIC_F_REQ)
 		goto out;
+
+	if (flags & INIC_F_RSP) {
+		bool matched = false;
+		unsigned long irq;
+
+		spin_lock_irqsave(&rsp_lock, irq);
+		if (rsp_slot.active && rsp_slot.seq == seq &&
+		    rsp_slot.type == type) {
+			rsp_slot.len = plen;
+			if (plen)
+				memcpy(rsp_slot.data,
+				       p + sizeof(struct inic_frame_hdr), plen);
+			rsp_slot.valid = true;
+			matched = true;
+		}
+		spin_unlock_irqrestore(&rsp_lock, irq);
+		if (matched) {
+			wake_up_interruptible(&rsp_wait);
+			goto out;
+		}
+	}
 
 	pr_debug("%s: rx type=%u flags=0x%04x seq=%u len=%u\n",
 		 DRV_NAME, type, flags, seq, plen);
@@ -557,6 +645,183 @@ out:
 	return rc;
 }
 
+static int inic_read_image(const char *path, u8 **out, size_t *out_len)
+{
+	struct file *f;
+	loff_t size, pos = 0;
+	ssize_t n;
+	u8 *buf;
+
+	f = filp_open(path, O_RDONLY, 0);
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	size = i_size_read(file_inode(f));
+	if (size < 40 || size > 8 * 1024 * 1024) {
+		filp_close(f, NULL);
+		return -EINVAL;
+	}
+	buf = kvmalloc(size, GFP_KERNEL);
+	if (!buf) {
+		filp_close(f, NULL);
+		return -ENOMEM;
+	}
+	n = kernel_read(f, buf, size, &pos);
+	filp_close(f, NULL);
+	if (n != size) {
+		kvfree(buf);
+		return -EIO;
+	}
+	if (memcmp(buf, "INICIMG1", 8) != 0) {
+		pr_err("%s: %s is not an INICIMG1 image\n", DRV_NAME, path);
+		kvfree(buf);
+		return -EINVAL;
+	}
+	*out = buf;
+	*out_len = size;
+	return 0;
+}
+
+static int inic_upload_image(void)
+{
+	u8 *buf = NULL, *req = NULL, *rsp = NULL;
+	size_t size = 0, off;
+	u32 rsp_len, total;
+	int rc, attempt;
+
+	if (!image)
+		return 0;
+	rc = inic_read_image(image, &buf, &size);
+	if (rc) {
+		pr_err("%s: cannot read image %s: %d\n", DRV_NAME, image, rc);
+		return rc;
+	}
+	if (size > INIC_IMG_STAGE_MAX) {
+		pr_err("%s: image too large: %zu > %u\n", DRV_NAME, size,
+		       INIC_IMG_STAGE_MAX);
+		rc = -EFBIG;
+		goto out;
+	}
+	total = (u32)size;
+	req = kmalloc(INIC_MAX_PAYLOAD, GFP_KERNEL);
+	rsp = kmalloc(INIC_MAX_PAYLOAD, GFP_KERNEL);
+	if (!req || !rsp) {
+		rc = -ENOMEM;
+		goto out;
+	}
+
+	pr_info("%s: sending image %s (%u bytes)\n", DRV_NAME, image, total);
+	inic_put_le32(req, total);
+	for (attempt = 0; attempt < 40; attempt++) {
+		rsp_len = 0;
+		rc = inic_request(INIC_MSG_IMG_START, req,
+				  sizeof(struct inic_img_start),
+				  rsp, &rsp_len, 100);
+		if (!rc)
+			break;
+		msleep(50);
+	}
+	if (rc) {
+		pr_err("%s: no answer to IMG_START: %d\n", DRV_NAME, rc);
+		goto out;
+	}
+	if (rsp_len < sizeof(struct inic_img_start_rsp)) {
+		rc = -EPROTO;
+		goto out;
+	}
+	if (inic_get_le32(rsp + 0) != total ||
+	    inic_get_le32(rsp + 4) < total ||
+	    inic_get_le32(rsp + 8) != 0) {
+		pr_err("%s: IMG_START rejected (status %d, max %u)\n", DRV_NAME,
+		       (s32)inic_get_le32(rsp + 8), inic_get_le32(rsp + 4));
+		rc = -EINVAL;
+		goto out;
+	}
+
+	off = 0;
+	while (off < size) {
+		u32 clen = (u32)min_t(size_t,
+			INIC_MAX_PAYLOAD - sizeof(struct inic_img_chunk),
+			size - off);
+
+		inic_put_le32(req + 0, (u32)off);
+		inic_put_le32(req + 4, clen);
+		memcpy(req + sizeof(struct inic_img_chunk), buf + off, clen);
+		for (attempt = 0; attempt < 10; attempt++) {
+			u32 ack_off, ack_len;
+			s32 status;
+
+			rsp_len = 0;
+			rc = inic_request(INIC_MSG_IMG_DATA, req,
+					  sizeof(struct inic_img_chunk) + clen,
+					  rsp, &rsp_len, 200);
+			if (rc)
+				continue;
+			if (rsp_len < sizeof(struct inic_img_ack)) {
+				rc = -EPROTO;
+				break;
+			}
+			ack_off = inic_get_le32(rsp + 0);
+			ack_len = inic_get_le32(rsp + 4);
+			status = (s32)inic_get_le32(rsp + 8);
+			if (status) {
+				rc = -EIO;
+				break;
+			}
+			if (ack_off != off || ack_len != clen) {
+				rc = -EPROTO;
+				break;
+			}
+			break;
+		}
+		if (rc) {
+			pr_err("%s: IMG_DATA at %zu failed: %d\n",
+			       DRV_NAME, off, rc);
+			goto out;
+		}
+		off += clen;
+	}
+
+	rsp_len = 0;
+	rc = inic_request(INIC_MSG_IMG_END, NULL, 0, rsp, &rsp_len, 3000);
+	if (rc) {
+		pr_err("%s: no answer to IMG_END: %d\n", DRV_NAME, rc);
+		goto out;
+	}
+	if (rsp_len < sizeof(struct inic_img_result)) {
+		rc = -EPROTO;
+		goto out;
+	}
+	if (inic_get_le32(rsp + 0) != 0) {
+		pr_err("%s: image unpack failed: status %d\n", DRV_NAME,
+		       (s32)inic_get_le32(rsp + 0));
+		rc = -EINVAL;
+		goto out;
+	}
+	pr_info("%s: image ready: entry=%08x load=%08x raw=%u crc=%08x\n",
+		DRV_NAME, inic_get_le32(rsp + 4), inic_get_le32(rsp + 8),
+		inic_get_le32(rsp + 12), inic_get_le32(rsp + 16));
+out:
+	kfree(rsp);
+	kfree(req);
+	kvfree(buf);
+	return rc;
+}
+
+static void inic_fail_cleanup(void)
+{
+	misc_deregister(&inic_misc);
+	dev_remove_pack(&inic_boot_ptype);
+	dev_remove_pack(&inic_ptype);
+	skb_queue_purge(&rx_queue);
+	if (boot_gpio_owned) {
+		gpio_set_value(reset_gpio, 1);
+		gpio_free(reset_gpio);
+		boot_gpio_owned = false;
+	}
+	dev_put(inic_dev);
+	inic_dev = NULL;
+}
+
 static int __init inic_dbg_init(void)
 {
 	int rc;
@@ -594,17 +859,13 @@ static int __init inic_dbg_init(void)
 	rc = inic_upload_firmware();
 	if (rc) {
 		pr_err("%s: firmware upload failed: %d\n", DRV_NAME, rc);
-		misc_deregister(&inic_misc);
-		dev_remove_pack(&inic_boot_ptype);
-		dev_remove_pack(&inic_ptype);
-		skb_queue_purge(&rx_queue);
-		if (boot_gpio_owned) {
-			gpio_set_value(reset_gpio, 1);
-			gpio_free(reset_gpio);
-			boot_gpio_owned = false;
-		}
-		dev_put(inic_dev);
-		inic_dev = NULL;
+		inic_fail_cleanup();
+		return rc;
+	}
+	rc = inic_upload_image();
+	if (rc) {
+		pr_err("%s: image upload failed: %d\n", DRV_NAME, rc);
+		inic_fail_cleanup();
 		return rc;
 	}
 	return 0;

@@ -29,6 +29,9 @@ enum inic_msg_type {
 	INIC_MSG_MEM_READ   = 5,
 	INIC_MSG_MEM_WRITE  = 6,
 	INIC_MSG_RESET      = 7,
+	INIC_MSG_IMG_START  = 8,
+	INIC_MSG_IMG_DATA   = 9,
+	INIC_MSG_IMG_END    = 10,
 };
 
 #define INIC_F_REQ   0x0001
@@ -59,6 +62,49 @@ struct inic_hello {
 struct inic_mem_req {
 	inic_u32 addr;
 	inic_u32 len;
+} __packed;
+
+/*
+ * Second-stage image loading.
+ *
+ * The host streams an INICIMG1 image to the running firmware. The firmware
+ * keeps the compressed image in its stage buffer, validates the header on
+ * IMG_END, unpacks the payload to load_addr inside adapter RAM and jumps to
+ * entry.
+ *
+ * Status fields are negative error codes (0 = success).
+ */
+#define INIC_IMG_STAGE_MAX (128u * 1024u)
+#define INIC_IMG_LOAD_MIN  0x80200000u
+#define INIC_IMG_LOAD_MAX  0x80800000u
+
+struct inic_img_start {
+	inic_u32 total_len;
+} __packed;
+
+struct inic_img_start_rsp {
+	inic_u32 total_len;
+	inic_u32 max_len;
+	inic_s32 status;
+} __packed;
+
+struct inic_img_chunk {
+	inic_u32 offset;
+	inic_u32 len;
+} __packed;
+
+struct inic_img_ack {
+	inic_u32 offset;
+	inic_u32 len;
+	inic_s32 status;
+} __packed;
+
+struct inic_img_result {
+	inic_s32 status;
+	inic_u32 entry;
+	inic_u32 load_addr;
+	inic_u32 raw_size;
+	inic_u32 raw_crc32;
 } __packed;
 
 static inline inic_u16 inic_get_le16(const inic_u8 *p)

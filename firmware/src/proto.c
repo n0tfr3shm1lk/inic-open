@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #include "proto.h"
 #include "util.h"
+#include "inic_image.h"
 
 #define HDR_SIZE 20u
+#define IMG_HDR_SIZE 40u
 
 static inic_u8 tx_buf[HDR_SIZE + INIC_MAX_PAYLOAD];
+static inic_u8 img_stage[INIC_IMG_STAGE_MAX];
 
 void inic_proto_init(struct inic_proto *p, const char *name,
 		     int (*send)(void *ctx, const inic_u8 *data, inic_u32 len),
@@ -15,7 +18,7 @@ void inic_proto_init(struct inic_proto *p, const char *name,
 	inic_memset(p, 0, sizeof(*p));
 	p->send = send;
 	p->send_ctx = send_ctx;
-	p->features = INIC_FEAT_LOG | INIC_FEAT_MEM;
+	p->features = INIC_FEAT_LOG | INIC_FEAT_MEM | INIC_FEAT_IMG_LOAD;
 	for (i = 0; i < sizeof(p->name) - 1 && name && name[i]; i++)
 		p->name[i] = name[i];
 }
@@ -53,6 +56,129 @@ int inic_proto_log(struct inic_proto *p, const char *text)
 	if (len > INIC_MAX_PAYLOAD)
 		len = INIC_MAX_PAYLOAD;
 	return inic_proto_send(p, INIC_MSG_LOG, INIC_F_RSP, 0, text, len);
+}
+
+static int img_send_rsp(struct inic_proto *p, inic_u8 type, inic_s32 status,
+			inic_u32 seq, const inic_u8 *payload, inic_u32 len)
+{
+	inic_u16 flags = INIC_F_RSP;
+
+	if (status)
+		flags |= INIC_F_ERR;
+	return inic_proto_send(p, type, flags, seq, payload, len);
+}
+
+static int img_handle_start(struct inic_proto *p, inic_u32 seq,
+			    const inic_u8 *pay, inic_u32 plen)
+{
+	inic_u8 rsp[12];
+	inic_u32 total = 0;
+	inic_s32 status = 0;
+
+	if (plen < 4) {
+		status = -1;
+	} else {
+		total = inic_get_le32(pay);
+		if (total == 0 || total > INIC_IMG_STAGE_MAX)
+			status = -2;
+	}
+	if (!status) {
+		p->img_active = 1;
+		p->img_total = total;
+		p->img_recv = 0;
+	} else {
+		p->img_active = 0;
+	}
+
+	inic_put_le32(rsp + 0, total);
+	inic_put_le32(rsp + 4, INIC_IMG_STAGE_MAX);
+	inic_put_le32(rsp + 8, (inic_u32)status);
+	return img_send_rsp(p, INIC_MSG_IMG_START, status, seq, rsp, 12);
+}
+
+static int img_handle_data(struct inic_proto *p, inic_u32 seq,
+			   const inic_u8 *pay, inic_u32 plen)
+{
+	inic_u8 rsp[12];
+	inic_u32 offset = 0, clen = 0;
+	inic_s32 status = 0;
+
+	if (plen < 8) {
+		status = -1;
+	} else {
+		offset = inic_get_le32(pay + 0);
+		clen = inic_get_le32(pay + 4);
+		if (clen != plen - 8)
+			status = -2;
+		else if (!p->img_active)
+			status = -3;
+		else if (offset > p->img_total || clen > p->img_total - offset)
+			status = -4;
+		else if (offset > p->img_recv)
+			status = -5;
+		else {
+			inic_memcpy(img_stage + offset, pay + 8, clen);
+			if (offset + clen > p->img_recv)
+				p->img_recv = offset + clen;
+		}
+	}
+
+	inic_put_le32(rsp + 0, offset);
+	inic_put_le32(rsp + 4, clen);
+	inic_put_le32(rsp + 8, (inic_u32)status);
+	return img_send_rsp(p, INIC_MSG_IMG_DATA, status, seq, rsp, 12);
+}
+
+static int img_handle_end(struct inic_proto *p, inic_u32 seq)
+{
+	inic_u8 rsp[20];
+	inic_s32 status = 0;
+	inic_u32 entry = 0, load_addr = 0, raw_size = 0, raw_crc = 0;
+	struct inic_image_info info;
+
+	if (!p->img_active || p->img_total < IMG_HDR_SIZE ||
+	    p->img_recv != p->img_total) {
+		status = -1;
+	} else if (inic_memcmp(img_stage, INIC_IMAGE_MAGIC, 8) != 0) {
+		status = -2;
+	} else {
+		entry = inic_get_le32(img_stage + 12);
+		load_addr = inic_get_le32(img_stage + 16);
+		raw_size = inic_get_le32(img_stage + 20);
+		raw_crc = inic_get_le32(img_stage + 32);
+
+		if (inic_get_le32(img_stage + 8) != INIC_IMAGE_VERSION) {
+			status = -3;
+		} else if (raw_size == 0 ||
+			   load_addr < INIC_IMG_LOAD_MIN ||
+			   load_addr >= INIC_IMG_LOAD_MAX ||
+			   raw_size > INIC_IMG_LOAD_MAX - load_addr) {
+			status = -4;
+		} else if (entry < load_addr ||
+			   entry >= load_addr + raw_size) {
+			status = -5;
+		} else if (inic_image_unpack(img_stage, p->img_total,
+					     (void *)load_addr,
+					     INIC_IMG_LOAD_MAX - load_addr,
+					     &info) != 0) {
+			status = -6;
+		} else {
+			entry = info.entry;
+			load_addr = info.load_addr;
+			raw_size = info.raw_size;
+			raw_crc = info.raw_crc32;
+		}
+	}
+	p->img_active = 0;
+	if (!status)
+		p->jump_entry = entry;
+
+	inic_put_le32(rsp + 0, (inic_u32)status);
+	inic_put_le32(rsp + 4, entry);
+	inic_put_le32(rsp + 8, load_addr);
+	inic_put_le32(rsp + 12, raw_size);
+	inic_put_le32(rsp + 16, raw_crc);
+	return img_send_rsp(p, INIC_MSG_IMG_END, status, seq, rsp, 20);
 }
 
 int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
@@ -99,6 +225,12 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 	case INIC_MSG_PING:
 		return inic_proto_send(p, INIC_MSG_PONG, INIC_F_RSP,
 				       seq, pay, plen);
+	case INIC_MSG_IMG_START:
+		return img_handle_start(p, seq, pay, plen);
+	case INIC_MSG_IMG_DATA:
+		return img_handle_data(p, seq, pay, plen);
+	case INIC_MSG_IMG_END:
+		return img_handle_end(p, seq);
 	case INIC_MSG_MEM_READ:
 	case INIC_MSG_MEM_WRITE:
 	default:

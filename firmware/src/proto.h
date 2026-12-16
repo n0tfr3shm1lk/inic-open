@@ -9,6 +9,10 @@ struct inic_proto {
 	void *send_ctx;
 	char name[16];
 	inic_u32 features;
+	inic_u32 jump_entry;
+	inic_u32 img_total;
+	inic_u32 img_recv;
+	inic_u8 img_active;
 };
 
 void inic_proto_init(struct inic_proto *p, const char *name,

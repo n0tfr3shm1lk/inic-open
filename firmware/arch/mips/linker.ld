@@ -4,7 +4,7 @@ ENTRY(_start)
 
 SECTIONS
 {
-	. = 0x80001000;
+	. = DEFINED(LOAD_ADDR) ? LOAD_ADDR : 0x80001000;
 
 	.text : {
 		*(.text.start)
