@@ -34,6 +34,7 @@ enum inic_msg_type {
 	INIC_MSG_IMG_END    = 10,
 	INIC_MSG_WIFI_INFO  = 11,
 	INIC_MSG_EEPROM     = 12,
+	INIC_MSG_WIFI_INIT  = 13,
 };
 
 #define INIC_F_REQ   0x0001
@@ -115,8 +116,12 @@ struct inic_img_result {
  *
  * chipset/revision come from MAC_CSR0, mac_sys_ctrl is the raw MAC_SYS_CTRL
  * register and mac is the factory MAC address stored in EEPROM.
+ * bbp_version/rfcsr0/rfcsr1 are values read back after WIFI_INIT,
+ * rf_type is the RF chip type (0x3853 = RF3853 on RT3883) and
+ * init_status is the result of the last WIFI_INIT (0 = success).
  */
 #define INIC_WIFI_EEPROM_SIZE 512u
+#define INIC_WIFI_RF_RT3883   0x3853u
 
 struct inic_wifi_info {
 	inic_u32 chipset;
@@ -125,6 +130,12 @@ struct inic_wifi_info {
 	inic_u32 mac_sys_ctrl;
 	inic_u8  mac[8];
 	inic_u32 eeprom_loaded;
+	inic_u32 bbp_version;
+	inic_u32 rf_type;
+	inic_u32 rfcsr0;
+	inic_u32 rfcsr1;
+	inic_s32 init_status;
+	inic_u32 mac_status;
 };
 
 static inline inic_u16 inic_get_le16(const inic_u8 *p)

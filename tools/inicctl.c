@@ -23,6 +23,7 @@ static const char *msg_name(unsigned int type)
 	case INIC_MSG_IMG_DATA: return "IMG_DATA";
 	case INIC_MSG_IMG_END: return "IMG_END";
 	case INIC_MSG_WIFI_INFO: return "WIFI_INFO";
+	case INIC_MSG_WIFI_INIT: return "WIFI_INIT";
 	case INIC_MSG_EEPROM: return "EEPROM";
 	default: return "?";
 	}
@@ -82,7 +83,7 @@ static int read_frame(int fd, int timeout_ms)
 				printf(" %02x", pay[j]);
 			putchar('\n');
 		}
-	} else if (type == INIC_MSG_WIFI_INFO &&
+	} else if ((type == INIC_MSG_WIFI_INFO || type == INIC_MSG_WIFI_INIT) &&
 		   len >= sizeof(struct inic_wifi_info)) {
 		printf("  chipset: 0x%04x\n", inic_get_le32(pay + 0));
 		printf("  revision: 0x%04x\n", inic_get_le32(pay + 4));
@@ -91,6 +92,12 @@ static int read_frame(int fd, int timeout_ms)
 		printf("  mac: %02x:%02x:%02x:%02x:%02x:%02x\n",
 		       pay[16], pay[17], pay[18], pay[19], pay[20], pay[21]);
 		printf("  eeprom_loaded: %u\n", inic_get_le32(pay + 24));
+		printf("  bbp_version: 0x%02x\n", inic_get_le32(pay + 28));
+		printf("  rf_type: 0x%04x\n", inic_get_le32(pay + 32));
+		printf("  rfcsr0: 0x%02x\n", inic_get_le32(pay + 36));
+		printf("  rfcsr1: 0x%02x\n", inic_get_le32(pay + 40));
+		printf("  init_status: %d\n", (int)inic_get_le32(pay + 44));
+		printf("  mac_status: 0x%08x\n", inic_get_le32(pay + 48));
 	} else if (len > 0) {
 		printf("  ");
 		for (unsigned int i = 0; i < len; i++) {
@@ -115,7 +122,7 @@ int main(int argc, char **argv)
 
 	if (argc < 2) {
 		fprintf(stderr,
-			"usage: %s ping [text] | hello | wifi | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
+			"usage: %s ping [text] | hello | wifi | wifi-init | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
 			argv[0]);
 		return 2;
 	}
@@ -220,6 +227,20 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		rc = read_frame(fd, 2000);
+		close(fd);
+		return rc;
+	}
+
+	if (strcmp(cmd, "wifi-init") == 0) {
+		int rc;
+
+		buf[0] = INIC_MSG_WIFI_INIT;
+		if (write(fd, buf, 1) != 1) {
+			perror("write");
+			close(fd);
+			return 1;
+		}
+		rc = read_frame(fd, 5000);
 		close(fd);
 		return rc;
 	}

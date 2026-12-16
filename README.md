@@ -11,8 +11,11 @@ EasyBox 904 xDSL) і нового драйвера для неї.
   (`include/inic_proto.h`, `firmware/src/proto.c`);
 - мінімальний Ethernet/RGMII-транспорт на боці RT3883
   (`firmware/arch/mips/eth.c`, Frame Engine/PDMA, опитування без переривань);
-- базовий доступ до Wi‑Fi-ядра RT3883 (`firmware/src/wifi.c`): регістри MAC
+- доступ до Wi‑Fi-ядра RT3883 (`firmware/src/wifi.c`): регістри MAC
   за адресою `0x10180000` та EEPROM за `0x1F040000`, повідомлення `WIFI_INFO`;
+- початкова ініціалізація Wi‑Fi MAC/BBP/RF для RT3883 + RF3853 за
+  послідовністю mainline `rt2800soc`/`rt2800lib`, повідомлення `WIFI_INIT`
+  і команда `inicctl wifi-init`;
 - мінімальний драйвер `inic_dbg`: транспорт кадрів EtherType `0x88B5`,
   `/dev/inic_dbg` і завантажувач прошивки через Boot ROM (RACFG, EtherType
   `0xFFFF`, скидання iNIC через GPIO 533);
@@ -96,6 +99,7 @@ insmod /tmp/inic_dbg.ko firmware=/tmp/inic-open.bin
 inicctl listen 1       # LOG від прошивки
 inicctl hello          # name=inic-open, proto_version=1
 inicctl wifi           # chipset/revision/MAC з EEPROM
+inicctl wifi-init      # ініціалізація MAC/BBP/RF (init_status має бути 0)
 inicctl rd 0x10181000 16   # читання фізичної пам’яті iNIC
 inicctl wr 0x100000 4 deadbeef   # запис фізичної пам’яті iNIC
 inicctl ping тест      # PONG

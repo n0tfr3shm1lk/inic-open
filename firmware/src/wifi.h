@@ -18,5 +18,6 @@ void inic_wifi_reg_write(inic_u32 off, inic_u32 val);
 inic_u8 inic_wifi_eeprom_read8(inic_u32 off);
 int inic_wifi_set_eeprom(const inic_u8 *data, inic_u32 len);
 void inic_wifi_get_info(struct inic_wifi_info *info);
+int inic_wifi_init(void);
 
 #endif

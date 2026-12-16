@@ -269,6 +269,22 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 			goto err;
 		return inic_proto_send(p, type, INIC_F_RSP, seq,
 				       (const void *)0, 0);
+	case INIC_MSG_WIFI_INIT: {
+		struct inic_wifi_info info;
+		const inic_u8 *raw = (const inic_u8 *)&info;
+		inic_s32 status;
+		inic_u32 i;
+
+		if (!p->wifi_init || !p->wifi_info)
+			goto err;
+		status = p->wifi_init();
+		p->wifi_info(&info);
+		for (i = 0; i < sizeof(info); i++)
+			payload[i] = raw[i];
+		return inic_proto_send(p, type,
+				       INIC_F_RSP | (status ? INIC_F_ERR : 0),
+				       seq, payload, sizeof(info));
+	}
 	case INIC_MSG_WIFI_INFO: {
 		struct inic_wifi_info info;
 		inic_u32 i;

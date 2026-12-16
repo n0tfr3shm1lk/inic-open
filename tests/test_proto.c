@@ -63,6 +63,19 @@ static void fake_wifi_info(struct inic_wifi_info *info)
 	info->mac[4] = 0x01;
 	info->mac[5] = 0x40;
 	info->eeprom_loaded = 1;
+	info->bbp_version = 0x30;
+	info->rf_type = INIC_WIFI_RF_RT3883;
+	info->rfcsr0 = 0xe0;
+	info->rfcsr1 = 0x03;
+	info->init_status = 0;
+	info->mac_status = 0x00000000;
+}
+
+static int fake_wifi_init_rc;
+
+static int fake_wifi_init(void)
+{
+	return fake_wifi_init_rc;
 }
 
 static unsigned int make_req(unsigned char *buf, unsigned char type,
@@ -234,7 +247,13 @@ int main(void)
 	    last_tx[36] != 0x00 || last_tx[37] != 0xe0 ||
 	    last_tx[38] != 0x92 || last_tx[39] != 0x00 ||
 	    last_tx[40] != 0x01 || last_tx[41] != 0x40 ||
-	    inic_get_le32(last_tx + 44) != 1)
+	    inic_get_le32(last_tx + 44) != 1 ||
+	    inic_get_le32(last_tx + 48) != 0x30 ||
+	    inic_get_le32(last_tx + 52) != INIC_WIFI_RF_RT3883 ||
+	    inic_get_le32(last_tx + 56) != 0xe0 ||
+	    inic_get_le32(last_tx + 60) != 0x03 ||
+	    inic_get_le32(last_tx + 64) != 0 ||
+	    inic_get_le32(last_tx + 68) != 0)
 		return 23;
 	/* WIFI_INFO without callback must return ERR. */
 	proto.wifi_info = NULL;
@@ -242,6 +261,28 @@ int main(void)
 	if (inic_proto_handle(&proto, req, len) != 0 ||
 	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR))
 		return 24;
+	/* WIFI_INIT success and failure. */
+	proto.wifi_info = fake_wifi_info;
+	proto.wifi_init = fake_wifi_init;
+	fake_wifi_init_rc = 0;
+	len = make_req(req, INIC_MSG_WIFI_INIT, INIC_F_REQ, 113, NULL, 0);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    last_tx_len != 20 + sizeof(struct inic_wifi_info) ||
+	    last_tx[5] != INIC_MSG_WIFI_INIT ||
+	    inic_get_le16(last_tx + 6) != INIC_F_RSP ||
+	    inic_get_le32(last_tx + 20) != 0x3883 ||
+	    inic_get_le32(last_tx + 52) != INIC_WIFI_RF_RT3883)
+		return 31;
+	fake_wifi_init_rc = -5;
+	len = make_req(req, INIC_MSG_WIFI_INIT, INIC_F_REQ, 114, NULL, 0);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR))
+		return 32;
+	proto.wifi_init = NULL;
+	len = make_req(req, INIC_MSG_WIFI_INIT, INIC_F_REQ, 115, NULL, 0);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR))
+		return 33;
 
 	/* MEM_WRITE / MEM_READ through callbacks. */
 	proto.mem_read = fake_mem_read;
