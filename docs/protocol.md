@@ -110,14 +110,27 @@ struct inic_wifi_info {
 
 1. скидання WPDMA і MAC (`MAC_SYS_CTRL` = RESET_CSR | RESET_BBP);
 2. очікування готовності BBP/RF (`MAC_STATUS_CFG`) і BBP (регістр 0);
-3. таблиці BBP для RT3883 (`wifi_init_bbp_3883`);
-4. таблиці RFCSR для RF3853 (`wifi_init_rfcsr_3883`, ECO 5);
-5. увімкнення TX і RX у `MAC_SYS_CTRL`.
+3. повна таблиця MAC `rt2800_init_registers` для RT3883 (швидкості, фільтри,
+   таймери, TX/RX конфігурація, очищення ключів, WCID, IV і беконів,
+   `US_CYC_CNT` з частоти шини RT3883 у `SYSCFG0`);
+4. таблиці BBP для RT3883 (`wifi_init_bbp_3883`);
+5. таблиці RFCSR для RF3853 (`wifi_init_rfcsr_3883`, ECO 5);
+6. увімкнення TX і RX у `MAC_SYS_CTRL`.
+
+Поля регістрів і маски взяті з `rt2800.h`; вони зібрані в
+`firmware/src/rt2800_regs.h`.
 
 Якщо `init_status != 0`, відповідь має прапорець `INIC_F_ERR`. На EasyBox
 перевірено: `init_status = 0`, `mac_sys_ctrl = 0x0000000c`, `bbp_version = 0x80`,
 `rfcsr0 = 0xe3`, `rfcsr1 = 0x03`; читання BBP4/137/148 і RFCSR32/33 після
 ініціалізації повертає записані значення (`0x50`, `0x0f`, `0xc8`, `0xd8`, `0x32`).
+Також звірено MAC-регістри: `RX_FILTER_CFG = 0x0001bf97`,
+`LEGACY_BASIC_RATE = 0x13f`, `HT_BASIC_RATE = 0x8003`, `TX_SW_CFG0 = 0x402`,
+`TX_TXBF_CFG_0 = 0x8000fc21`, `TXOP_HLDR_ET = 2`,
+`TX_FBK_CFG_3S_0 = 0x12111008`, `EXP_ACK_TIME = 0x002400ca`, `TX_RTS_CFG`
+містить `RTS_THRES = 2353`, `TXOP_CTRL_CFG = 0x583f`, `US_CYC_CNT = 0x7d`
+(125 МГц; `SYSCFG0 = 0x2334`, CPU 500 МГц, без DDR2), лічильники
+`RX_STA_CNT0..2` після ініціалізації нульові.
 
 Прошивка читає регістри Wi-Fi MAC за фізичною адресою `0x10180000` через
 некешовану область KSEG1. На платі iNIC власний EEPROM не запрограмований

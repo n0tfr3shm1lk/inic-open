@@ -13,8 +13,9 @@ EasyBox 904 xDSL) і нового драйвера для неї.
   (`firmware/arch/mips/eth.c`, Frame Engine/PDMA, опитування без переривань);
 - доступ до Wi‑Fi-ядра RT3883 (`firmware/src/wifi.c`): регістри MAC
   за адресою `0x10180000` та EEPROM за `0x1F040000`, повідомлення `WIFI_INFO`;
-- початкова ініціалізація Wi‑Fi MAC/BBP/RF для RT3883 + RF3853 за
-  послідовністю mainline `rt2800soc`/`rt2800lib`, повідомлення `WIFI_INIT`
+- ініціалізація Wi‑Fi MAC/BBP/RF для RT3883 + RF3853 за послідовністю
+  mainline `rt2800soc`/`rt2800lib`: повна таблиця `rt2800_init_registers`
+  (`firmware/src/rt2800_regs.h`), BBP/RFCSR, повідомлення `WIFI_INIT`
   і команда `inicctl wifi-init`;
 - мінімальний драйвер `inic_dbg`: транспорт кадрів EtherType `0x88B5`,
   `/dev/inic_dbg` і завантажувач прошивки через Boot ROM (RACFG, EtherType
