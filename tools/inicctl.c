@@ -24,6 +24,7 @@ static const char *msg_name(unsigned int type)
 	case INIC_MSG_IMG_END: return "IMG_END";
 	case INIC_MSG_WIFI_INFO: return "WIFI_INFO";
 	case INIC_MSG_WIFI_INIT: return "WIFI_INIT";
+	case INIC_MSG_WIFI_CHANNEL: return "WIFI_CHANNEL";
 	case INIC_MSG_EEPROM: return "EEPROM";
 	default: return "?";
 	}
@@ -98,6 +99,18 @@ static int read_frame(int fd, int timeout_ms)
 		printf("  rfcsr1: 0x%02x\n", inic_get_le32(pay + 40));
 		printf("  init_status: %d\n", (int)inic_get_le32(pay + 44));
 		printf("  mac_status: 0x%08x\n", inic_get_le32(pay + 48));
+		printf("  channel: %u\n", inic_get_le32(pay + 52));
+		printf("  rfcsr8: 0x%02x\n", inic_get_le32(pay + 56));
+		printf("  rfcsr9: 0x%02x\n", inic_get_le32(pay + 60));
+		printf("  bbp66: 0x%02x\n", inic_get_le32(pay + 64));
+	} else if (type == INIC_MSG_WIFI_CHANNEL &&
+		   len >= sizeof(struct inic_wifi_channel_rsp)) {
+		printf("  status: %d\n", (int)inic_get_le32(pay + 0));
+		printf("  channel: %u\n", inic_get_le32(pay + 4));
+		printf("  rfcsr8: 0x%02x\n", inic_get_le32(pay + 8));
+		printf("  rfcsr9: 0x%02x\n", inic_get_le32(pay + 12));
+		printf("  rfcsr1: 0x%02x\n", inic_get_le32(pay + 16));
+		printf("  bbp66: 0x%02x\n", inic_get_le32(pay + 20));
 	} else if (len > 0) {
 		printf("  ");
 		for (unsigned int i = 0; i < len; i++) {
@@ -122,7 +135,7 @@ int main(int argc, char **argv)
 
 	if (argc < 2) {
 		fprintf(stderr,
-			"usage: %s ping [text] | hello | wifi | wifi-init | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
+			"usage: %s ping [text] | hello | wifi | wifi-init | channel <n> | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
 			argv[0]);
 		return 2;
 	}
@@ -236,6 +249,28 @@ int main(int argc, char **argv)
 
 		buf[0] = INIC_MSG_WIFI_INIT;
 		if (write(fd, buf, 1) != 1) {
+			perror("write");
+			close(fd);
+			return 1;
+		}
+		rc = read_frame(fd, 5000);
+		close(fd);
+		return rc;
+	}
+
+	if (strcmp(cmd, "channel") == 0) {
+		unsigned long ch;
+		int rc;
+
+		if (argc < 3) {
+			fprintf(stderr, "usage: %s channel <n>\n", argv[0]);
+			close(fd);
+			return 2;
+		}
+		ch = strtoul(argv[2], NULL, 0);
+		buf[0] = INIC_MSG_WIFI_CHANNEL;
+		inic_put_le32(buf + 1, (unsigned int)ch);
+		if (write(fd, buf, 5) != 5) {
 			perror("write");
 			close(fd);
 			return 1;

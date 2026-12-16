@@ -17,6 +17,10 @@ EasyBox 904 xDSL) і нового драйвера для неї.
   mainline `rt2800soc`/`rt2800lib`: повна таблиця `rt2800_init_registers`
   (`firmware/src/rt2800_regs.h`), BBP/RFCSR, повідомлення `WIFI_INIT`
   і команда `inicctl wifi-init`;
+- вибір каналу RF3853 (20 МГц, HT40 вимкнено) за `rt2800_config_channel_rf3853`:
+  таблиця `rf_vals_3853`, BBP-налаштування RT3883, попередня калібровка
+  частоти, потужність і LNA з EEPROM, `TX_BAND_CFG`/`TX_PIN_CFG`,
+  повідомлення `WIFI_CHANNEL` і команда `inicctl channel <n>`;
 - мінімальний драйвер `inic_dbg`: транспорт кадрів EtherType `0x88B5`,
   `/dev/inic_dbg` і завантажувач прошивки через Boot ROM (RACFG, EtherType
   `0xFFFF`, скидання iNIC через GPIO 533);
@@ -101,6 +105,7 @@ inicctl listen 1       # LOG від прошивки
 inicctl hello          # name=inic-open, proto_version=1
 inicctl wifi           # chipset/revision/MAC з EEPROM
 inicctl wifi-init      # ініціалізація MAC/BBP/RF (init_status має бути 0)
+inicctl channel 6      # вибір каналу (2.4 ГГц) або 36 (5 ГГц), 20 МГц
 inicctl rd 0x10181000 16   # читання фізичної пам’яті iNIC
 inicctl wr 0x100000 4 deadbeef   # запис фізичної пам’яті iNIC
 inicctl ping тест      # PONG

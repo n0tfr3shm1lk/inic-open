@@ -285,6 +285,33 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 				       INIC_F_RSP | (status ? INIC_F_ERR : 0),
 				       seq, payload, sizeof(info));
 	}
+	case INIC_MSG_WIFI_CHANNEL: {
+		struct inic_wifi_channel_rsp rsp;
+		inic_u32 channel;
+		inic_s32 status;
+
+		if (plen < sizeof(struct inic_wifi_channel_req) ||
+		    !p->wifi_set_channel)
+			goto err;
+		channel = inic_get_le32(pay);
+		status = p->wifi_set_channel((int)channel);
+		inic_memset(&rsp, 0, sizeof(rsp));
+		rsp.status = status;
+		rsp.channel = channel;
+		if (!status && p->wifi_info) {
+			struct inic_wifi_info info;
+
+			p->wifi_info(&info);
+			rsp.channel = info.channel;
+			rsp.rfcsr8 = info.rfcsr8;
+			rsp.rfcsr9 = info.rfcsr9;
+			rsp.rfcsr1 = info.rfcsr1;
+			rsp.bbp66 = info.bbp66;
+		}
+		return inic_proto_send(p, type,
+				       INIC_F_RSP | (status ? INIC_F_ERR : 0),
+				       seq, (const inic_u8 *)&rsp, sizeof(rsp));
+	}
 	case INIC_MSG_WIFI_INFO: {
 		struct inic_wifi_info info;
 		inic_u32 i;

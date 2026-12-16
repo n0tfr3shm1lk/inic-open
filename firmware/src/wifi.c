@@ -61,8 +61,38 @@
 
 /* RFCSR fields used during initialisation. */
 #define RFCSR1_RF_BLOCK_EN 0x01u
+#define RFCSR1_PLL_PD      0x02u
+#define RFCSR1_RX0_PD      0x04u
+#define RFCSR1_TX0_PD      0x08u
+#define RFCSR1_RX1_PD      0x10u
+#define RFCSR1_TX1_PD      0x20u
+#define RFCSR1_RX2_PD      0x40u
+#define RFCSR1_TX2_PD      0x80u
 #define RFCSR2_RESCAL_BP   0x40u
 #define RFCSR2_RESCAL_EN   0x80u
+#define RFCSR3_VCOCAL_EN   0x80u
+#define RFCSR17_CODE_MASK  0x7fu
+#define RFCSR36_RF_BS      0x80u
+
+/* Registers used for channel tuning. */
+#define REG_TX_PIN_CFG      0x1328u
+#define REG_TX_BAND_CFG     0x132cu
+#define REG_CH_IDLE_STA     0x1130u
+#define REG_CH_BUSY_STA     0x1134u
+#define REG_CH_BUSY_STA_SEC 0x1138u
+
+/* EEPROM word indices of the extended map used by RT3883. */
+#define EEPROM_W_NIC_CONF0      0x1au
+#define EEPROM_W_NIC_CONF1      0x1bu
+#define EEPROM_W_FREQ           0x22u
+#define EEPROM_W_LNA            0x26u
+#define EEPROM_W_EXT_LNA2       0x27u
+#define EEPROM_W_TXPOWER_BG1    0x30u
+#define EEPROM_W_TXPOWER_BG2    0x37u
+#define EEPROM_W_EXT_TXPOWER_BG3 0x3eu
+#define EEPROM_W_TXPOWER_A1     0x4bu
+#define EEPROM_W_TXPOWER_A2     0x65u
+#define EEPROM_W_EXT_TXPOWER_A3 0x7fu
 
 #define WIFI_BUSY_COUNT 100u
 #define WIFI_BUSY_DELAY 100u
@@ -75,11 +105,20 @@ static inic_u32 wifi_bbp_version;
 static inic_u32 wifi_rfcsr0;
 static inic_u32 wifi_rfcsr1;
 static inic_u32 wifi_mac_status;
+static inic_u32 wifi_channel;
+static inic_u32 wifi_rfcsr8;
+static inic_u32 wifi_rfcsr9;
+static inic_u32 wifi_bbp66;
 
 static void wifi_delay(volatile inic_u32 n)
 {
 	while (n--)
 		__asm__ __volatile__("" ::: "memory");
+}
+
+static void wifi_delay_us(unsigned int us)
+{
+	wifi_delay(us * 20u);
 }
 
 inic_u32 inic_wifi_reg_read(inic_u32 off)
@@ -687,6 +726,363 @@ static void wifi_init_registers(void)
 #undef SET_PROT_CFG
 }
 
+struct wifi_channel_entry {
+	inic_u16 channel;
+	inic_u8 rf1;
+	inic_u8 rf3;
+};
+
+static const struct wifi_channel_entry wifi_channels_3853[] = {
+	{1, 0xf1, 0x02}, {2, 0xf1, 0x07}, {3, 0xf2, 0x02},
+	{4, 0xf2, 0x07}, {5, 0xf3, 0x02}, {6, 0xf3, 0x07},
+	{7, 0xf4, 0x02}, {8, 0xf4, 0x07}, {9, 0xf5, 0x02},
+	{10, 0xf5, 0x07}, {11, 0xf6, 0x02}, {12, 0xf6, 0x07},
+	{13, 0xf7, 0x02}, {14, 0xf8, 0x04},
+	{36, 0x56, 0x04}, {38, 0x56, 0x06}, {40, 0x56, 0x08},
+	{44, 0x57, 0x00}, {46, 0x57, 0x02}, {48, 0x57, 0x04},
+	{52, 0x57, 0x08}, {54, 0x57, 0x0a}, {56, 0x58, 0x00},
+	{60, 0x58, 0x04}, {62, 0x58, 0x06}, {64, 0x58, 0x08},
+	{100, 0x5b, 0x08}, {102, 0x5b, 0x0a}, {104, 0x5c, 0x00},
+	{108, 0x5c, 0x04}, {110, 0x5c, 0x06}, {112, 0x5c, 0x08},
+	{114, 0x5c, 0x0a}, {116, 0x5d, 0x00}, {118, 0x5d, 0x02},
+	{120, 0x5d, 0x04}, {124, 0x5d, 0x08}, {126, 0x5d, 0x0a},
+	{128, 0x5e, 0x00}, {132, 0x5e, 0x04}, {134, 0x5e, 0x06},
+	{136, 0x5e, 0x08}, {140, 0x5f, 0x00}, {149, 0x5f, 0x09},
+	{151, 0x5f, 0x0b}, {153, 0x60, 0x01}, {157, 0x60, 0x05},
+	{159, 0x60, 0x07}, {161, 0x60, 0x09}, {165, 0x61, 0x01},
+	{167, 0x61, 0x03}, {169, 0x61, 0x05}, {171, 0x61, 0x07},
+	{173, 0x61, 0x09},
+};
+
+static inic_u16 wifi_eeprom_read16(unsigned int word)
+{
+	if (!wifi_eeprom_loaded)
+		return 0;
+	return (inic_u16)wifi_eeprom[word * 2] |
+	       ((inic_u16)wifi_eeprom[word * 2 + 1] << 8);
+}
+
+static inic_u8 wifi_eeprom_byte(unsigned int word, unsigned int offset)
+{
+	if (!wifi_eeprom_loaded)
+		return 0;
+	return wifi_eeprom[word * 2 + offset];
+}
+
+static int wifi_lna_gain(int channel, int *gain)
+{
+	inic_u16 val;
+
+	if (!wifi_eeprom_loaded)
+		return -1;
+	if (channel <= 14)
+		*gain = wifi_eeprom_read16(EEPROM_W_LNA) & 0xff;
+	else if (channel <= 64)
+		*gain = (wifi_eeprom_read16(EEPROM_W_LNA) >> 8) & 0xff;
+	else if (channel <= 128)
+		*gain = wifi_eeprom_read16(EEPROM_W_EXT_LNA2) & 0xff;
+	else
+		*gain = (wifi_eeprom_read16(EEPROM_W_EXT_LNA2) >> 8) & 0xff;
+	val = (inic_u16)*gain;
+	return (int)val;
+}
+
+static void wifi_bbp_write_with_rx_chain(inic_u8 word, inic_u8 value,
+					 int rx_chains)
+{
+	int chain;
+
+	for (chain = 0; chain < rx_chains; chain++) {
+		inic_u8 reg = wifi_bbp_read(27);
+
+		reg = (inic_u8)((reg & ~0x60u) | ((chain << 5) & 0x60u));
+		wifi_bbp_write(27, reg);
+		wifi_bbp_write(word, value);
+	}
+}
+
+static void wifi_freq_cal_mode1(inic_u8 freq_offset)
+{
+	inic_u8 code = freq_offset & RFCSR17_CODE_MASK;
+	inic_u8 rfcsr, prev;
+
+	if (code > 0x5f)
+		code = 0x5f;
+	rfcsr = wifi_rfcsr_read(17);
+	prev = rfcsr & RFCSR17_CODE_MASK;
+	if (prev == code)
+		return;
+	while (prev != code) {
+		if (prev < code)
+			prev++;
+		else
+			prev--;
+		rfcsr = (inic_u8)((rfcsr & ~RFCSR17_CODE_MASK) |
+				  (prev & RFCSR17_CODE_MASK));
+		wifi_rfcsr_write(17, rfcsr);
+		wifi_delay_us(1000);
+	}
+}
+
+static inic_u32 wifi_tx_pin_cfg(int channel, int tx_chains, int rx_chains)
+{
+	inic_u32 tx_pin = 0;
+	int chain;
+
+	for (chain = 0; chain < tx_chains && chain < 3; chain++) {
+		if (chain == 0) {
+			if (channel > 14)
+				tx_pin |= 0x00000001u; /* PA_PE_A0_EN */
+			else
+				tx_pin |= 0x00000002u; /* PA_PE_G0_EN */
+		} else if (chain == 1) {
+			if (channel > 14)
+				tx_pin |= 0x00000004u; /* PA_PE_A1_EN */
+			else
+				tx_pin |= 0x00000008u; /* PA_PE_G1_EN */
+		} else {
+			if (channel > 14)
+				tx_pin |= 0x01000000u; /* PA_PE_A2_EN */
+			else
+				tx_pin |= 0x02000000u; /* PA_PE_G2_EN */
+		}
+	}
+	for (chain = 0; chain < rx_chains && chain < 3; chain++) {
+		if (chain == 0)
+			tx_pin |= 0x00000100u | 0x00000200u;
+		else if (chain == 1)
+			tx_pin |= 0x00000400u | 0x00000800u;
+		else
+			tx_pin |= 0x10000000u | 0x20000000u;
+	}
+	tx_pin |= 0x00010000u; /* RFTR_EN */
+	tx_pin |= 0x00040000u; /* TRSW_EN */
+	return tx_pin;
+}
+
+int inic_wifi_set_channel(int channel)
+{
+	const struct wifi_channel_entry *entry = 0;
+	unsigned int i, count = sizeof(wifi_channels_3853) /
+				 sizeof(wifi_channels_3853[0]);
+	inic_u16 nic_conf0, nic_conf1;
+	int tx_chains, rx_chains, lna_gain = 0;
+	inic_u8 pwr1, pwr2, pwr3, rfcsr, bbp;
+	unsigned int pwr_idx;
+	inic_u32 reg;
+
+	if (!wifi_inited)
+		return -1;
+	if (!wifi_eeprom_loaded)
+		return -3;
+	for (i = 0; i < count; i++) {
+		if (wifi_channels_3853[i].channel == (inic_u16)channel) {
+			entry = &wifi_channels_3853[i];
+			break;
+		}
+	}
+	if (!entry)
+		return -2;
+
+	nic_conf0 = wifi_eeprom_read16(EEPROM_W_NIC_CONF0);
+	nic_conf1 = wifi_eeprom_read16(EEPROM_W_NIC_CONF1);
+	rx_chains = nic_conf0 & 0x0f;
+	tx_chains = (nic_conf0 >> 4) & 0x0f;
+	if (rx_chains < 1 || rx_chains > 3)
+		rx_chains = 3;
+	if (tx_chains < 1 || tx_chains > 3)
+		tx_chains = 3;
+	wifi_lna_gain(channel, &lna_gain);
+
+	/* RT3883 BBP adjustment. */
+	bbp = (channel > 14) ? 0x48 : 0x38;
+	wifi_bbp_write_with_rx_chain(66, bbp, rx_chains);
+	wifi_bbp_write(69, 0x12);
+	wifi_bbp_write(70, channel <= 14 ? 0x0a : 0x00);
+	wifi_bbp_write(73, 0x10);
+	wifi_bbp_write(62, channel > 14 ? 0x1d : 0x2d);
+	wifi_bbp_write(63, channel > 14 ? 0x1d : 0x2d);
+	wifi_bbp_write(64, channel > 14 ? 0x1d : 0x2d);
+
+	/* RF3853 channel programming (HT20). */
+	wifi_rfcsr_write(6, channel <= 14 ? 0x40 :
+			    (channel < 132 ? 0x80 : 0x40));
+	wifi_rfcsr_write(8, entry->rf1);
+	wifi_rfcsr_write(9, entry->rf3);
+	wifi_rfcsr_write(11, channel <= 14 ? 0x46 : 0x48);
+	wifi_rfcsr_write(12, channel <= 14 ? 0x1a : 0x52);
+	wifi_rfcsr_write(13, 0x12);
+
+	rfcsr = wifi_rfcsr_read(1);
+	rfcsr &= (inic_u8)~(RFCSR1_RX0_PD | RFCSR1_TX0_PD |
+			    RFCSR1_RX1_PD | RFCSR1_TX1_PD |
+			    RFCSR1_RX2_PD | RFCSR1_TX2_PD);
+	rfcsr |= RFCSR1_RF_BLOCK_EN | RFCSR1_PLL_PD;
+	if (tx_chains >= 1)
+		rfcsr |= RFCSR1_TX0_PD;
+	if (tx_chains >= 2)
+		rfcsr |= RFCSR1_TX1_PD;
+	if (tx_chains >= 3)
+		rfcsr |= RFCSR1_TX2_PD;
+	if (rx_chains >= 1)
+		rfcsr |= RFCSR1_RX0_PD;
+	if (rx_chains >= 2)
+		rfcsr |= RFCSR1_RX1_PD;
+	if (rx_chains >= 3)
+		rfcsr |= RFCSR1_RX2_PD;
+	wifi_rfcsr_write(1, rfcsr);
+
+	wifi_freq_cal_mode1((inic_u8)(wifi_eeprom_read16(EEPROM_W_FREQ) & 0xff));
+
+	rfcsr = wifi_rfcsr_read(30);
+	rfcsr &= (inic_u8)~0x06;
+	wifi_rfcsr_write(30, rfcsr);
+
+	wifi_rfcsr_write(31, channel <= 14 ? 0xa0 : 0x80);
+	wifi_rfcsr_write(32, 0xd8);
+	wifi_rfcsr_write(34, channel <= 14 ? 0x3c : 0x20);
+
+	rfcsr = wifi_rfcsr_read(36);
+	if (channel <= 14)
+		rfcsr |= RFCSR36_RF_BS;
+	else
+		rfcsr &= (inic_u8)~RFCSR36_RF_BS;
+	wifi_rfcsr_write(36, rfcsr);
+
+	if (channel <= 14)
+		rfcsr = 0x23;
+	else if (channel < 100)
+		rfcsr = 0x36;
+	else if (channel < 132)
+		rfcsr = 0x32;
+	else
+		rfcsr = 0x30;
+	wifi_rfcsr_write(39, rfcsr);
+
+	wifi_rfcsr_write(44, channel <= 14 ? 0x93 : 0x9b);
+	if (channel <= 14)
+		rfcsr = 0xbb;
+	else if (channel < 100)
+		rfcsr = 0xeb;
+	else if (channel < 132)
+		rfcsr = 0xb3;
+	else
+		rfcsr = 0x9b;
+	wifi_rfcsr_write(45, rfcsr);
+
+	wifi_rfcsr_write(49, channel <= 14 ? 0x8e : 0x8a);
+	wifi_rfcsr_write(50, 0x86);
+	wifi_rfcsr_write(51, channel <= 14 ? 0x75 : 0x51);
+	wifi_rfcsr_write(52, channel <= 14 ? 0x45 : 0x05);
+
+	/* Default TX power from EEPROM. */
+	if (channel <= 14)
+		pwr_idx = (unsigned int)(channel - 1);
+	else
+		pwr_idx = i - 14;
+	if (channel <= 14) {
+		pwr1 = wifi_eeprom_byte(EEPROM_W_TXPOWER_BG1, pwr_idx) & 0x1f;
+		pwr2 = wifi_eeprom_byte(EEPROM_W_TXPOWER_BG2, pwr_idx) & 0x1f;
+		pwr3 = wifi_eeprom_byte(EEPROM_W_EXT_TXPOWER_BG3, pwr_idx) & 0x1f;
+	} else {
+		inic_u8 p1 = wifi_eeprom_byte(EEPROM_W_TXPOWER_A1, pwr_idx) & 0x1f;
+		inic_u8 p2 = wifi_eeprom_byte(EEPROM_W_TXPOWER_A2, pwr_idx) & 0x1f;
+		inic_u8 p3 = wifi_eeprom_byte(EEPROM_W_EXT_TXPOWER_A3, pwr_idx) & 0x1f;
+
+		pwr1 = 0x48 | ((p1 & 0x18) << 1) | (p1 & 0x7);
+		pwr2 = 0x48 | ((p2 & 0x18) << 1) | (p2 & 0x7);
+		pwr3 = 0x48 | ((p3 & 0x18) << 1) | (p3 & 0x7);
+	}
+	wifi_rfcsr_write(53, pwr1);
+	wifi_rfcsr_write(54, pwr2);
+	wifi_rfcsr_write(55, pwr3);
+
+	bbp = (inic_u8)((pwr1 >> 5) | ((pwr2 & 0xe0) >> 1));
+	wifi_bbp_write(109, bbp);
+	bbp = wifi_bbp_read(110);
+	bbp = (inic_u8)((bbp & 0x0f) | ((pwr3 & 0xe0) >> 1));
+	wifi_bbp_write(110, bbp);
+
+	wifi_rfcsr_write(57, channel <= 14 ? 0x6e : 0x3e);
+
+	/* Enable RF tuning and wait for VCO calibration. */
+	rfcsr = wifi_rfcsr_read(3);
+	rfcsr |= RFCSR3_VCOCAL_EN;
+	wifi_rfcsr_write(3, rfcsr);
+	wifi_delay_us(2000);
+
+	bbp = wifi_bbp_read(49);
+	wifi_bbp_write(49, bbp & 0xfe);
+	wifi_bbp_write(49, bbp);
+
+	/* BBP settings for RT3883. */
+	wifi_bbp_write(62, (inic_u8)(0x37 - lna_gain));
+	wifi_bbp_write(63, (inic_u8)(0x37 - lna_gain));
+	wifi_bbp_write(64, (inic_u8)(0x37 - lna_gain));
+	wifi_bbp_write(86, rx_chains > 1 ? 0x46 : 0x00);
+
+	if (channel <= 14) {
+		if (nic_conf1 & 0x0004) { /* EXTERNAL_LNA_2G */
+			wifi_bbp_write(82, 0x62);
+			wifi_bbp_write(82, 0x62);
+			wifi_bbp_write(75, 0x46);
+		} else {
+			wifi_bbp_write(82, 0x84);
+			wifi_bbp_write(75, 0x50);
+		}
+		wifi_bbp_write(83, 0x8a);
+	} else {
+		wifi_bbp_write(82, 0x82);
+		wifi_bbp_write(83, 0x9a);
+		if (nic_conf1 & 0x0008) /* EXTERNAL_LNA_5G */
+			wifi_bbp_write(75, 0x46);
+		else
+			wifi_bbp_write(75, 0x50);
+	}
+
+	/* TX band selection. */
+	reg = inic_wifi_reg_read(REG_TX_BAND_CFG);
+	reg &= ~0x00000007u;
+	if (channel > 14)
+		reg |= 0x00000002u; /* TX_BAND_CFG_A */
+	else
+		reg |= 0x00000004u; /* TX_BAND_CFG_BG */
+	inic_wifi_reg_write(REG_TX_BAND_CFG, reg);
+
+	/* TX/RX antenna pin configuration. */
+	inic_wifi_reg_write(REG_TX_PIN_CFG,
+			    wifi_tx_pin_cfg(channel, tx_chains, rx_chains));
+
+	/* RT3883 AGC init and HT20 bandwidth. */
+	wifi_bbp_write(105, 0x34);
+	if (channel <= 14)
+		reg = (inic_u32)(0x2e + lna_gain);
+	else
+		reg = (inic_u32)(0x20 + (lna_gain * 5) / 3);
+	wifi_bbp_write_with_rx_chain(66, (inic_u8)reg, rx_chains);
+	wifi_delay_us(1200);
+
+	bbp = wifi_bbp_read(4);
+	bbp &= (inic_u8)~0x18u; /* BBP4_BANDWIDTH = 0 (HT20) */
+	wifi_bbp_write(4, bbp);
+	bbp = wifi_bbp_read(3);
+	bbp &= (inic_u8)~0x20u; /* BBP3_HT40_MINUS = 0 */
+	wifi_bbp_write(3, bbp);
+
+	wifi_delay_us(1200);
+	reg = inic_wifi_reg_read(REG_CH_IDLE_STA);
+	reg = inic_wifi_reg_read(REG_CH_BUSY_STA);
+	reg = inic_wifi_reg_read(REG_CH_BUSY_STA_SEC);
+	(void)reg;
+
+	wifi_channel = (inic_u32)channel;
+	wifi_rfcsr8 = wifi_rfcsr_read(8);
+	wifi_rfcsr9 = wifi_rfcsr_read(9);
+	wifi_rfcsr1 = wifi_rfcsr_read(1);
+	wifi_bbp66 = wifi_bbp_read(66);
+	return 0;
+}
+
 int inic_wifi_init(void)
 {
 	inic_s32 status;
@@ -748,5 +1144,12 @@ void inic_wifi_get_info(struct inic_wifi_info *info)
 		info->rfcsr1 = wifi_rfcsr1;
 		info->init_status = wifi_init_status;
 		info->mac_status = wifi_mac_status;
+	}
+	if (wifi_channel) {
+		info->channel = wifi_channel;
+		info->rfcsr8 = wifi_rfcsr8;
+		info->rfcsr9 = wifi_rfcsr9;
+		info->rfcsr1 = wifi_rfcsr1;
+		info->bbp66 = wifi_bbp66;
 	}
 }

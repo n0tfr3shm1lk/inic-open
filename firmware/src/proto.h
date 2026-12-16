@@ -9,6 +9,7 @@ struct inic_proto {
 	void *send_ctx;
 	void (*wifi_info)(struct inic_wifi_info *info);
 	int (*wifi_init)(void);
+	int (*wifi_set_channel)(int channel);
 	int (*mem_read)(inic_u32 addr, void *dst, inic_u32 len);
 	int (*mem_write)(inic_u32 addr, const void *src, inic_u32 len);
 	int (*eeprom_set)(const inic_u8 *data, inic_u32 len);

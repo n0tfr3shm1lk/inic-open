@@ -44,6 +44,7 @@ int main(void)
 	inic_proto_init(&proto, INIC_FW_NAME, inic_arch_send, (void *)0);
 	proto.wifi_info = inic_wifi_get_info;
 	proto.wifi_init = inic_wifi_init;
+	proto.wifi_set_channel = inic_wifi_set_channel;
 	proto.mem_read = inic_arch_mem_read;
 	proto.mem_write = inic_arch_mem_write;
 	proto.eeprom_set = inic_wifi_set_eeprom;

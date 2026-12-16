@@ -42,6 +42,7 @@ struct inic_frame_hdr {
 | `WIFI_INFO` (11) | драйвер → прошивка | немає |
 | `EEPROM` (12) | драйвер → прошивка | 512 байт EEPROM iNIC |
 | `WIFI_INIT` (13) | драйвер → прошивка | немає |
+| `WIFI_CHANNEL` (14) | драйвер → прошивка | `struct inic_wifi_channel_req` |
 
 `HELLO` повертає:
 
@@ -86,7 +87,7 @@ struct inic_img_result {
 
 ## Wi-Fi обладнання
 
-`WIFI_INFO` і `WIFI_INIT` повертають `struct inic_wifi_info` (52 байти):
+`WIFI_INFO` і `WIFI_INIT` повертають `struct inic_wifi_info` (68 байтів):
 
 ```c
 struct inic_wifi_info {
@@ -102,6 +103,10 @@ struct inic_wifi_info {
     u32 rfcsr1;        // RFCSR 1 після WIFI_INIT
     s32 init_status;   // результат останнього WIFI_INIT (0 = успіх, -100 = не запускався)
     u32 mac_status;    // MAC_STATUS_CFG (0x10181200) після WIFI_INIT
+    u32 channel;       // поточний канал (0 = не встановлено)
+    u32 rfcsr8;        // RFCSR 8 після вибору каналу
+    u32 rfcsr9;        // RFCSR 9 після вибору каналу
+    u32 bbp66;         // BBP 66 після вибору каналу
 };
 ```
 
@@ -131,6 +136,41 @@ struct inic_wifi_info {
 містить `RTS_THRES = 2353`, `TXOP_CTRL_CFG = 0x583f`, `US_CYC_CNT = 0x7d`
 (125 МГц; `SYSCFG0 = 0x2334`, CPU 500 МГц, без DDR2), лічильники
 `RX_STA_CNT0..2` після ініціалізації нульові.
+
+
+## Вибір каналу (`WIFI_CHANNEL`, 14)
+
+Payload запиту — `struct inic_wifi_channel_req { u32 channel; }`.
+Відповідь — `struct inic_wifi_channel_rsp`:
+
+```c
+struct inic_wifi_channel_rsp {
+    s32 status;   // 0 = успіх, -1 = Wi-Fi не ініціалізовано,
+                  // -2 = невідомий канал, -3 = немає EEPROM
+    u32 channel;
+    u32 rfcsr8;
+    u32 rfcsr9;
+    u32 rfcsr1;
+    u32 bbp66;
+};
+```
+
+`WIFI_CHANNEL` виконує налаштування каналу RF3853 для 20 МГц (HT40 вимкнено)
+за послідовністю mainline `rt2800_config_channel_rf3853`:
+таблиця `rf_vals_3853` (RFCSR8 = `rf1`, RFCSR9 = `rf3`), BBP-коригування
+RT3883 (66/69/70/73/62/63/64), RFCSR 1/6/8/9/11/12/13/30/31/32/34/36/39/44/45
+/49/50/51/52/53/54/55/57, попередня калібровка частоти
+(`EEPROM_FREQ_OFFSET`, RFCSR17), потужність TX і LNA з EEPROM
+(`TXPOWER_BG1/2`, `EXT_TXPOWER_BG3`, `TXPOWER_A1/2`, `EXT_TXPOWER_A3`,
+`LNA`, `EXT_LNA2`), `TX_BAND_CFG`, `TX_PIN_CFG`, BBP 105/66/4/3 і очищення
+лічильників зайнятості каналу. Кількість TX/RX ланцюгів береться з
+`EEPROM_NIC_CONF0` (`TXPATH`/`RXPATH`).
+
+На EasyBox перевірено: `channel 6` → `rfcsr8 = 0xf3`, `rfcsr9 = 0x07`,
+`bbp66 = 0x38`; `channel 36` → `0x56`, `0x04`, `0x30`; `channel 1` →
+`0xf1`, `0x02`, `0x38`; `channel 149` → `0x5f`, `0x09`, `0x30`;
+`TX_BAND_CFG = 0x2` (діапазон A), `TX_PIN_CFG = 0x31050f05`;
+невідомий канал 200 → `status = -2` з прапорцем `INIC_F_ERR`.
 
 Прошивка читає регістри Wi-Fi MAC за фізичною адресою `0x10180000` через
 некешовану область KSEG1. На платі iNIC власний EEPROM не запрограмований

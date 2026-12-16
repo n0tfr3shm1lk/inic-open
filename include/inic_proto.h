@@ -35,6 +35,7 @@ enum inic_msg_type {
 	INIC_MSG_WIFI_INFO  = 11,
 	INIC_MSG_EEPROM     = 12,
 	INIC_MSG_WIFI_INIT  = 13,
+	INIC_MSG_WIFI_CHANNEL = 14,
 };
 
 #define INIC_F_REQ   0x0001
@@ -136,7 +137,24 @@ struct inic_wifi_info {
 	inic_u32 rfcsr1;
 	inic_s32 init_status;
 	inic_u32 mac_status;
+	inic_u32 channel;
+	inic_u32 rfcsr8;
+	inic_u32 rfcsr9;
+	inic_u32 bbp66;
 };
+
+struct inic_wifi_channel_req {
+	inic_u32 channel;
+} __packed;
+
+struct inic_wifi_channel_rsp {
+	inic_s32 status;
+	inic_u32 channel;
+	inic_u32 rfcsr8;
+	inic_u32 rfcsr9;
+	inic_u32 rfcsr1;
+	inic_u32 bbp66;
+} __packed;
 
 static inline inic_u16 inic_get_le16(const inic_u8 *p)
 {

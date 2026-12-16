@@ -69,6 +69,17 @@ static void fake_wifi_info(struct inic_wifi_info *info)
 	info->rfcsr1 = 0x03;
 	info->init_status = 0;
 	info->mac_status = 0x00000000;
+	info->channel = 6;
+	info->rfcsr8 = 0xf3;
+	info->rfcsr9 = 0x07;
+	info->bbp66 = 0x30;
+}
+
+static int fake_set_channel_rc;
+
+static int fake_wifi_set_channel(int channel)
+{
+	return fake_set_channel_rc;
 }
 
 static int fake_wifi_init_rc;
@@ -253,7 +264,11 @@ int main(void)
 	    inic_get_le32(last_tx + 56) != 0xe0 ||
 	    inic_get_le32(last_tx + 60) != 0x03 ||
 	    inic_get_le32(last_tx + 64) != 0 ||
-	    inic_get_le32(last_tx + 68) != 0)
+	    inic_get_le32(last_tx + 68) != 0 ||
+	    inic_get_le32(last_tx + 72) != 6 ||
+	    inic_get_le32(last_tx + 76) != 0xf3 ||
+	    inic_get_le32(last_tx + 80) != 0x07 ||
+	    inic_get_le32(last_tx + 84) != 0x30)
 		return 23;
 	/* WIFI_INFO without callback must return ERR. */
 	proto.wifi_info = NULL;
@@ -283,6 +298,34 @@ int main(void)
 	if (inic_proto_handle(&proto, req, len) != 0 ||
 	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR))
 		return 33;
+	/* WIFI_CHANNEL success and failure. */
+	proto.wifi_set_channel = fake_wifi_set_channel;
+	fake_set_channel_rc = 0;
+	inic_put_le32(req2, 6);
+	len = make_req(req, INIC_MSG_WIFI_CHANNEL, INIC_F_REQ, 116, req2, 4);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    last_tx_len != 20 + sizeof(struct inic_wifi_channel_rsp) ||
+	    last_tx[5] != INIC_MSG_WIFI_CHANNEL ||
+	    inic_get_le16(last_tx + 6) != INIC_F_RSP ||
+	    inic_get_le32(last_tx + 20) != 0 ||
+	    inic_get_le32(last_tx + 24) != 6 ||
+	    inic_get_le32(last_tx + 28) != 0xf3 ||
+	    inic_get_le32(last_tx + 32) != 0x07 ||
+	    inic_get_le32(last_tx + 36) != 0x03 ||
+	    inic_get_le32(last_tx + 40) != 0x30)
+		return 34;
+	inic_put_le32(req2, 200);
+	fake_set_channel_rc = -2;
+	len = make_req(req, INIC_MSG_WIFI_CHANNEL, INIC_F_REQ, 117, req2, 4);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR) ||
+	    inic_get_le32(last_tx + 20) != (unsigned int)-2)
+		return 35;
+	proto.wifi_set_channel = NULL;
+	len = make_req(req, INIC_MSG_WIFI_CHANNEL, INIC_F_REQ, 118, req2, 4);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR))
+		return 36;
 
 	/* MEM_WRITE / MEM_READ through callbacks. */
 	proto.mem_read = fake_mem_read;
