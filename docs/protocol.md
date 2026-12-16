@@ -1,0 +1,87 @@
+# Протокол налагодження iNIC
+
+Кадри передаються в Ethernet-пакетах з EtherType `0x88B5`. Усі поля
+little-endian. Після Ethernet-заголовка йде `struct inic_frame_hdr` (20 байт)
+і payload довжиною `len`.
+
+```c
+struct inic_frame_hdr {
+    u32 magic;     // 0x494E4943 = "INIC"
+    u8  version;   // 1
+    u8  type;      // INIC_MSG_*
+    u16 flags;     // INIC_F_*
+    u32 seq;       // номер запиту, відповідь повторює його
+    u32 len;       // довжина payload
+    u32 crc32;     // CRC32 payload
+};
+```
+
+Прапорці:
+
+| Прапорець | Значення |
+| --- | --- |
+| `INIC_F_REQ` | запит від драйвера |
+| `INIC_F_RSP` | відповідь прошивки |
+| `INIC_F_ACK` | підтвердження |
+| `INIC_F_ERR` | помилка |
+
+Типи повідомлень:
+
+| Тип | Напрямок | Payload |
+| --- | --- | --- |
+| `HELLO` (1) | драйвер → прошивка / відповідь | `struct inic_hello` |
+| `PING` (2) | драйвер → прошивка | довільні байти |
+| `PONG` (3) | прошивка → драйвер | ті самі байти |
+| `LOG` (4) | прошивка → драйвер | текст логу |
+| `MEM_READ` (5) | драйвер → прошивка | `struct inic_mem_req` (поки не реалізовано) |
+| `MEM_WRITE` (6) | драйвер → прошивка | `struct inic_mem_req` + дані (поки не реалізовано) |
+| `RESET` (7) | драйвер → прошивка | немає (поки не реалізовано) |
+
+`HELLO` повертає:
+
+```c
+struct inic_hello {
+    u8  name[16];      // ім'я прошивки, нуль-терміноване
+    u32 proto_version; // 1
+    u32 features;      // INIC_FEAT_*
+};
+```
+
+## Приклад обміну
+
+```
+host -> adapter: HELLO flags=REQ seq=1 len=0
+adapter -> host: HELLO flags=RSP seq=1 len=24
+host -> adapter: PING flags=REQ seq=2 payload="test"
+adapter -> host: PONG flags=RSP seq=2 payload="test"
+adapter -> host: LOG  flags=RSP seq=0 payload="inic-open debug firmware started\n"
+```
+
+## /dev/inic_dbg
+
+Драйвер `inic_dbg` створює символьний пристрій `/dev/inic_dbg`:
+
+- `write()`: перший байт — тип (`INIC_MSG_HELLO`, `INIC_MSG_PING`), далі
+  payload. Драйвер виставляє `INIC_F_REQ` і новий `seq`.
+- `read()`: повертає один повний кадр прошивки (заголовок + payload).
+- `poll()`: очікує наявність кадру.
+
+Приклад:
+
+```sh
+printf '\002ping' > /dev/inic_dbg
+cat /dev/inic_dbg
+```
+
+## Транспорт на залізі
+
+Прошивка використовує мінімальний polling-драйвер Frame Engine/PDMA RT3883
+(`firmware/arch/mips/eth.c`): 32 дескриптори TX/RX, буфери по 2048 байт,
+доступ через некешовану область KSEG1 (`0xA0000000 | phys`). Кадри протоколу
+передаються в Ethernet-кадрі EtherType `0x88B5`; заголовок `inic_frame_hdr`
+іде одразу після 14-байтного Ethernet-заголовка.
+
+Boot ROM спілкується окремим EtherType `0xFFFF` (RACFG). Драйвер `inic_dbg`
+скидає iNIC через GPIO, чекає `BOOT_NOTIFY`, заливає Boot ROM-образ
+частинами `BOOT_UPLOAD` (до 1024 байт, ACK = той самий `sequence` з ехом
+даних) і надсилає `BOOT_STARTUP`.

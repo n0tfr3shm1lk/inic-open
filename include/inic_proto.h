@@ -1,0 +1,106 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef INIC_PROTO_H
+#define INIC_PROTO_H
+
+#include "inic_types.h"
+
+/*
+ * Simple debug protocol between the host driver and the open iNIC firmware.
+ *
+ * Frames are carried in Ethernet frames with EtherType INIC_ETHERTYPE.
+ * All fields are little-endian. A frame is:
+ *
+ *   struct inic_frame_hdr
+ *   payload[len]
+ *
+ * CRC32 is the standard reflected CRC32 over the payload only.
+ */
+
+#define INIC_ETHERTYPE       0x88B5
+#define INIC_FRAME_MAGIC     0x494E4943u /* "INIC" little-endian */
+#define INIC_PROTO_VERSION   1
+#define INIC_MAX_PAYLOAD     1024
+
+enum inic_msg_type {
+	INIC_MSG_HELLO      = 1,
+	INIC_MSG_PING       = 2,
+	INIC_MSG_PONG       = 3,
+	INIC_MSG_LOG        = 4,
+	INIC_MSG_MEM_READ   = 5,
+	INIC_MSG_MEM_WRITE  = 6,
+	INIC_MSG_RESET      = 7,
+};
+
+#define INIC_F_REQ   0x0001
+#define INIC_F_RSP   0x0002
+#define INIC_F_ACK   0x0004
+#define INIC_F_ERR   0x0008
+
+struct inic_frame_hdr {
+	inic_u32 magic;
+	inic_u8  version;
+	inic_u8  type;
+	inic_u16 flags;
+	inic_u32 seq;
+	inic_u32 len;
+	inic_u32 crc32;
+} __packed;
+
+struct inic_hello {
+	inic_u8  name[16];
+	inic_u32 proto_version;
+	inic_u32 features;
+} __packed;
+
+#define INIC_FEAT_LOG      0x00000001
+#define INIC_FEAT_MEM      0x00000002
+#define INIC_FEAT_IMG_LOAD 0x00000004
+
+struct inic_mem_req {
+	inic_u32 addr;
+	inic_u32 len;
+} __packed;
+
+static inline inic_u16 inic_get_le16(const inic_u8 *p)
+{
+	return (inic_u16)p[0] | ((inic_u16)p[1] << 8);
+}
+
+static inline inic_u32 inic_get_le32(const inic_u8 *p)
+{
+	return (inic_u32)p[0] | ((inic_u32)p[1] << 8) |
+	       ((inic_u32)p[2] << 16) | ((inic_u32)p[3] << 24);
+}
+
+static inline void inic_put_le16(inic_u8 *p, inic_u16 v)
+{
+	p[0] = (inic_u8)v;
+	p[1] = (inic_u8)(v >> 8);
+}
+
+static inline void inic_put_le32(inic_u8 *p, inic_u32 v)
+{
+	p[0] = (inic_u8)v;
+	p[1] = (inic_u8)(v >> 8);
+	p[2] = (inic_u8)(v >> 16);
+	p[3] = (inic_u8)(v >> 24);
+}
+
+static inline inic_u32 inic_crc32_update(inic_u32 crc, const inic_u8 *data, inic_u32 len)
+{
+	inic_u32 i, j;
+
+	for (i = 0; i < len; i++) {
+		crc ^= data[i];
+		for (j = 0; j < 8; j++)
+			crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+	}
+	return crc;
+}
+
+static inline inic_u32 inic_crc32(const inic_u8 *data, inic_u32 len)
+{
+	return inic_crc32_update(0xFFFFFFFFu, data, len) ^ 0xFFFFFFFFu;
+}
+
+#endif

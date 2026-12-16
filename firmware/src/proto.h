@@ -1,0 +1,22 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef INIC_FW_PROTO_H
+#define INIC_FW_PROTO_H
+
+#include "inic_proto.h"
+
+struct inic_proto {
+	int (*send)(void *ctx, const inic_u8 *data, inic_u32 len);
+	void *send_ctx;
+	char name[16];
+	inic_u32 features;
+};
+
+void inic_proto_init(struct inic_proto *p, const char *name,
+		     int (*send)(void *ctx, const inic_u8 *data, inic_u32 len),
+		     void *send_ctx);
+int inic_proto_send(struct inic_proto *p, inic_u8 type, inic_u16 flags,
+		    inic_u32 seq, const void *payload, inic_u32 len);
+int inic_proto_log(struct inic_proto *p, const char *text);
+int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len);
+
+#endif

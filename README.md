@@ -1,0 +1,108 @@
+# inic-open — відкрита прошивка та драйвер для iNIC Ralink RT3883
+
+Окремий проєкт для відкритої прошивки Wi‑Fi адаптера iNIC (Ralink RT3883,
+EasyBox 904 xDSL) і нового драйвера для неї.
+
+Поточна стадія — **завантаження прошивки в адаптер і зв’язок із драйвером**:
+
+- формат власного образу прошивки (`INICIMG1`) із CRC32 та стисненням LZSS;
+- розпакування образу в адаптері (`firmware/src/image.c`, `lzss.c`);
+- простий протокол кадрів між прошивкою та драйвером
+  (`include/inic_proto.h`, `firmware/src/proto.c`);
+- мінімальний Ethernet/RGMII-транспорт на боці RT3883
+  (`firmware/arch/mips/eth.c`, Frame Engine/PDMA, опитування без переривань);
+- мінімальний драйвер `inic_dbg`: транспорт кадрів EtherType `0x88B5`,
+  `/dev/inic_dbg` і завантажувач прошивки через Boot ROM (RACFG, EtherType
+  `0xFFFF`, скидання iNIC через GPIO 533);
+- MIPS-прошивка з точкою входу `0x80001000` (`firmware/arch/mips`,
+  `firmware/src/main.c`).
+
+Функції Wi‑Fi (802.11, MLME, робота з радіо) ще не реалізовані. Це наступний
+етап.
+
+## Структура
+
+```
+include/                 спільні заголовки протоколу та образу
+firmware/                код прошивки для адаптера (MIPS32 little-endian)
+  arch/mips/             стартовий код, лінкер-скрипт, Ethernet-транспорт
+  src/image.c, lzss.c    розпакування образу прошивки
+  src/proto.c            обробка кадрів від драйвера (HELLO, PING, LOG)
+  src/main.c             точка входу прошивки та слабкі HAL-хуки
+driver/                  Linux-модуль inic_dbg (транспорт і завантажувач)
+tools/                   inic_image.py, inic_bootimg.py, inicctl.c, inic_boot.c
+tests/                   host-тести для образу та протоколу
+docs/                    опис протоколу й форматів образу
+```
+
+## Швидка перевірка
+
+```sh
+make test
+make firmware-mips CROSS_COMPILE=/шлях/до/mips-openwrt-linux-
+make tools
+```
+
+Для MIPS-збірки використовується little-endian, тому у `CROSS_COMPILE`
+має бути тулчейн, який приймає `-EL` (наприклад, OpenWrt
+`mips_24kc_gcc-.../mips-openwrt-linux-`). Результат:
+
+- `firmware/build/firmware.elf` — ELF з точкою входу `0x80001000`;
+- `firmware/build/firmware.bootrom.bin` — образ для Boot ROM iNIC:
+  сирий код за адресою `0x80001000` плюс 40-байтний CRC-заголовок
+  (`tools/inic_bootimg.py`).
+
+`make test` перевіряє пакування/розпакування LZSS та сирого образу, CRC,
+пошкодження заголовка/даних, а також відповіді протоколу на HELLO/PING/LOG.
+
+## Драйвер і завантаження прошивки на EasyBox
+
+Модуль реєструє транспорт для EtherType `0x88B5` (протокол `inic-open`)
+і EtherType `0xFFFF` (Boot ROM RACFG), а також `/dev/inic_dbg`.
+Параметри модуля:
+
+- `ifname` — інтерфейс, підключений до iNIC (типово `wlan`);
+- `reset_gpio` — лінія скидання iNIC (типово `533`, тобто GPIO 21 на VR9);
+- `firmware` — шлях до Boot ROM-образу; якщо задано, модуль при завантаженні
+  скидає iNIC, чекає `BOOT_NOTIFY`, заливає образ частинами по 1024 байти
+  (з ACK і повтором) і надсилає `BOOT_STARTUP`.
+
+```sh
+make -C driver KDIR=/шлях/до/linux-6.12.112
+scp driver/inic_dbg.ko root@192.168.1.1:/tmp/
+scp firmware/build/firmware.bootrom.bin root@192.168.1.1:/tmp/inic-open.bin
+ssh root@192.168.1.1
+# на роутері: перед insmod після користувацького reset через sysfs
+[ -e /sys/class/gpio/gpio533 ] && echo 533 > /sys/class/gpio/unexport
+ifconfig wlan up        # або: ip link set wlan up
+insmod /tmp/inic_dbg.ko firmware=/tmp/inic-open.bin
+# у dmesg: waiting for BOOT_NOTIFY -> uploaded 3408 bytes -> starting firmware
+inicctl listen 1       # LOG від прошивки
+inicctl hello          # name=inic-open, proto_version=1
+inicctl ping тест      # PONG
+```
+
+Без параметра `firmware` модуль лише реєструє транспорт і не скидає iNIC.
+
+Увага: одночасно з модулем не повинен бути завантажений вендорський
+`rt3883_iNIC` (він теж слухає `wlan`). Перед тестами `wifi down` і `rmmod`.
+
+## Завантажувач для експериментів
+
+`tools/inic_boot.c` — користувацький помічник для протоколу Boot ROM:
+смикання GPIO, прийом `BOOT_NOTIFY`, заливка образу, `BOOT_STARTUP`.
+
+```sh
+CC=mips-openwrt-linux-gcc
+$CC -static -O2 -o inic_boot tools/inic_boot.c
+# на роутері:
+./inic_boot -i wlan -g 533 -t 3000             # тільки слухати BOOT_NOTIFY
+./inic_boot -i wlan -g 533 -u -f /tmp/inic-open.bin
+```
+
+## Далі
+
+1. Драйвер Wi‑Fi і реалізація 802.11 у прошивці (MLME, радіо, сканування).
+2. Використання `INICIMG1` як другого етапу: завантажувач у прошивці
+   розпаковує образ в адаптері (зараз перший етап іде сирим Boot ROM-образом).
+3. Інтеграція в стандартний OpenWrt (`/etc/config/wireless`, netifd, LuCI).

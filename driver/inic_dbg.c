@@ -1,0 +1,635 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Minimal host driver for the open iNIC firmware.
+ *
+ * It only provides the transport for the debug protocol:
+ *   - injects frames with EtherType INIC_ETHERTYPE on a master netdevice
+ *   - receives frames from the adapter and queues them for /dev/inic_dbg
+ *
+ * WiFi functionality is not implemented here yet.
+ */
+
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/netdevice.h>
+#include <linux/etherdevice.h>
+#include <linux/skbuff.h>
+#include <linux/miscdevice.h>
+#include <linux/fs.h>
+#include <linux/uaccess.h>
+#include <linux/poll.h>
+#include <linux/wait.h>
+#include <linux/mutex.h>
+#include <linux/atomic.h>
+#include <linux/string.h>
+#include <linux/if_ether.h>
+#include <linux/gpio.h>
+#include <linux/delay.h>
+#include <linux/file.h>
+#include <linux/slab.h>
+#include <linux/jiffies.h>
+#include <net/net_namespace.h>
+
+#include "inic_proto.h"
+
+#define DRV_NAME "inic_dbg"
+#define RX_MAX_FRAME (sizeof(struct inic_frame_hdr) + INIC_MAX_PAYLOAD)
+
+static char *ifname = "wlan";
+module_param(ifname, charp, 0444);
+MODULE_PARM_DESC(ifname, "Master Ethernet interface connected to the iNIC");
+
+static int reset_gpio = 533;
+module_param(reset_gpio, int, 0444);
+MODULE_PARM_DESC(reset_gpio, "iNIC reset GPIO (-1 to skip hardware reset)");
+
+static char *firmware;
+module_param(firmware, charp, 0444);
+MODULE_PARM_DESC(firmware, "Optional Boot ROM firmware file to upload at load time");
+
+static struct net_device *inic_dev;
+static struct packet_type inic_ptype;
+static DEFINE_MUTEX(inic_tx_lock);
+static atomic_t tx_seq = ATOMIC_INIT(1);
+static atomic_t rx_frames = ATOMIC_INIT(0);
+static atomic_t rx_dropped = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(rx_wait);
+static struct sk_buff_head rx_queue;
+
+static int inic_send_msg(inic_u8 type, inic_u16 flags, inic_u32 seq,
+			 const void *payload, inic_u32 len)
+{
+	struct sk_buff *skb;
+	struct ethhdr *eth;
+	inic_u8 *p;
+	u8 *pay;
+	int rc = 0;
+
+	if (!inic_dev || !netif_running(inic_dev))
+		return -ENETDOWN;
+	if (len > INIC_MAX_PAYLOAD)
+		return -EMSGSIZE;
+
+	skb = alloc_skb(ETH_HLEN + sizeof(struct inic_frame_hdr) + len, GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+
+	eth = skb_put(skb, ETH_HLEN);
+	/* Broadcast until a firmware MAC address is learned. */
+	eth_broadcast_addr(eth->h_dest);
+	ether_addr_copy(eth->h_source, inic_dev->dev_addr);
+	eth->h_proto = htons(INIC_ETHERTYPE);
+
+	pay = skb_put(skb, sizeof(struct inic_frame_hdr) + len);
+	p = pay;
+	inic_put_le32(p + 0, INIC_FRAME_MAGIC);
+	p[4] = INIC_PROTO_VERSION;
+	p[5] = type;
+	inic_put_le16(p + 6, flags);
+	inic_put_le32(p + 8, seq);
+	inic_put_le32(p + 12, len);
+	inic_put_le32(p + 16, inic_crc32((const inic_u8 *)payload, len));
+	if (len && payload)
+		memcpy(p + sizeof(struct inic_frame_hdr), payload, len);
+
+	skb->dev = inic_dev;
+	skb->protocol = htons(INIC_ETHERTYPE);
+	skb_reset_mac_header(skb);
+	skb_reset_network_header(skb);
+
+	mutex_lock(&inic_tx_lock);
+	rc = dev_queue_xmit(skb);
+	mutex_unlock(&inic_tx_lock);
+
+	if (rc != NET_XMIT_SUCCESS && rc != NET_XMIT_DROP) {
+		/* dev_queue_xmit consumes the skb. */
+		return -EIO;
+	}
+	return 0;
+}
+
+static int inic_rx(struct sk_buff *skb, struct net_device *dev,
+		   struct packet_type *pt, struct net_device *orig_dev)
+{
+	const inic_u8 *p = skb->data;
+	u32 len = skb->len;
+	u32 total, plen, seq, crc, magic;
+	u8 version, type;
+	u16 flags;
+	struct sk_buff *copy;
+
+	(void)orig_dev;
+	if (dev != inic_dev)
+		goto out;
+
+	/* Some paths keep the Ethernet header in skb->data. */
+	if (len >= ETH_HLEN + sizeof(struct inic_frame_hdr) &&
+	    inic_get_le32(p) != INIC_FRAME_MAGIC &&
+	    inic_get_le32(p + ETH_HLEN) == INIC_FRAME_MAGIC) {
+		p += ETH_HLEN;
+		len -= ETH_HLEN;
+	}
+	if (len < sizeof(struct inic_frame_hdr))
+		goto out;
+
+	magic = inic_get_le32(p + 0);
+	version = p[4];
+	type = p[5];
+	flags = inic_get_le16(p + 6);
+	seq = inic_get_le32(p + 8);
+	plen = inic_get_le32(p + 12);
+	crc = inic_get_le32(p + 16);
+
+	if (magic != INIC_FRAME_MAGIC || version != INIC_PROTO_VERSION)
+		goto out;
+	if (plen > INIC_MAX_PAYLOAD || plen > len - sizeof(struct inic_frame_hdr))
+		goto out;
+	total = sizeof(struct inic_frame_hdr) + plen;
+	if (inic_crc32(p + sizeof(struct inic_frame_hdr), plen) != crc)
+		goto out;
+
+	/* Requests sent by the host are not interesting to the user. */
+	if (flags & INIC_F_REQ)
+		goto out;
+
+	pr_debug("%s: rx type=%u flags=0x%04x seq=%u len=%u\n",
+		 DRV_NAME, type, flags, seq, plen);
+	pr_debug("%s: rx payload len=%u\n", DRV_NAME, plen);
+
+	copy = alloc_skb(total, GFP_ATOMIC);
+	if (!copy) {
+		atomic_inc(&rx_dropped);
+		goto out;
+	}
+	memcpy(skb_put(copy, total), p, total);
+	skb_queue_tail(&rx_queue, copy);
+	atomic_inc(&rx_frames);
+	wake_up_interruptible(&rx_wait);
+
+out:
+	consume_skb(skb);
+	return NET_RX_SUCCESS;
+}
+
+static ssize_t inic_read(struct file *file, char __user *buf,
+			 size_t count, loff_t *ppos)
+{
+	struct sk_buff *skb;
+	size_t len;
+
+	(void)file;
+	(void)ppos;
+
+	for (;;) {
+		wait_event_interruptible(rx_wait, !skb_queue_empty(&rx_queue));
+		if (signal_pending(current))
+			return -ERESTARTSYS;
+		skb = skb_dequeue(&rx_queue);
+		if (!skb)
+			continue;
+		len = skb->len;
+		if (count < len) {
+			skb_queue_head(&rx_queue, skb);
+			return -EMSGSIZE;
+		}
+		if (copy_to_user(buf, skb->data, len)) {
+			consume_skb(skb);
+			return -EFAULT;
+		}
+		consume_skb(skb);
+		return (ssize_t)len;
+	}
+}
+
+static ssize_t inic_write(struct file *file, const char __user *buf,
+			  size_t count, loff_t *ppos)
+{
+	u8 *tmp;
+	u32 seq;
+	int rc;
+
+	(void)file;
+	(void)ppos;
+
+	if (count < 1 || count > INIC_MAX_PAYLOAD + 1)
+		return -EINVAL;
+	tmp = kmalloc(count, GFP_KERNEL);
+	if (!tmp)
+		return -ENOMEM;
+	if (copy_from_user(tmp, buf, count)) {
+		kfree(tmp);
+		return -EFAULT;
+	}
+
+	seq = (u32)atomic_inc_return(&tx_seq);
+	rc = inic_send_msg(tmp[0], INIC_F_REQ, seq, tmp + 1, count - 1);
+	kfree(tmp);
+	if (rc)
+		return rc;
+	return count;
+}
+
+static __poll_t inic_poll(struct file *file, poll_table *wait)
+{
+	__poll_t mask = 0;
+
+	(void)file;
+	poll_wait(file, &rx_wait, wait);
+	if (!skb_queue_empty(&rx_queue))
+		mask |= EPOLLIN | EPOLLRDNORM;
+	return mask;
+}
+
+static const struct file_operations inic_fops = {
+	.owner = THIS_MODULE,
+	.open = NULL,
+	.read = inic_read,
+	.write = inic_write,
+	.poll = inic_poll,
+	.llseek = noop_llseek,
+};
+
+static struct miscdevice inic_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = DRV_NAME,
+	.fops = &inic_fops,
+	.mode = 0600,
+};
+
+/*
+ * Bootstrap (Boot ROM) uploader.
+ *
+ * The Boot ROM of the RT3883 iNIC speaks the vendor "RACFG" protocol on
+ * EtherType 0xFFFF. After a reset it sends BOOT_NOTIFY frames, accepts
+ * BOOT_UPLOAD chunks (up to 1024 bytes each, acknowledged with the same
+ * sequence and an echo of the chunk) and starts the firmware on BOOT_STARTUP.
+ * No profile upload is required for the open debug firmware.
+ */
+#define BOOT_ETHERTYPE 0xFFFFu
+#define BOOT_MAGIC     0x18142880u
+#define BOOT_CMD_NOTIFY  0x0001
+#define BOOT_CMD_INITCFG 0x0002
+#define BOOT_CMD_UPLOAD  0x0003
+#define BOOT_CMD_STARTUP 0x0004
+#define BOOT_CHUNK_MAX   1024u
+
+struct inic_boot_hdr {
+	u32 magic;
+	u16 command_type;
+	u16 command_id;
+	u16 length;
+	u16 sequence;
+	u16 dev_id;
+	u16 dev_type;
+	u16 command_seq;
+	u16 flags;
+	s32 status;
+	u32 reserved[2];
+} __packed;
+
+static const u8 inic_boot_src[ETH_ALEN] = { 0x01, 0x0c, 0x43, 0x00, 0x00, 0x00 };
+static struct packet_type inic_boot_ptype;
+static DECLARE_WAIT_QUEUE_HEAD(boot_wait);
+static DEFINE_SPINLOCK(boot_lock);
+static bool boot_uploading;
+static u16 boot_expect_id;
+static u16 boot_expect_seq;
+static bool boot_expect_any_seq;
+static u16 boot_expect_len;
+static bool boot_ack_valid;
+static u16 boot_ack_id;
+static u16 boot_ack_seq;
+static u16 boot_ack_len;
+static u8 boot_ack_payload[BOOT_CHUNK_MAX];
+static bool boot_gpio_owned;
+
+static int inic_boot_rx(struct sk_buff *skb, struct net_device *dev,
+			struct packet_type *pt, struct net_device *orig_dev)
+{
+	const struct inic_boot_hdr *h;
+	u16 type, id, len, seq;
+	unsigned long flags;
+
+	(void)pt;
+	(void)orig_dev;
+	if (dev != inic_dev || !READ_ONCE(boot_uploading))
+		goto out;
+	if (skb->len < sizeof(*h))
+		goto out;
+	if (!pskb_may_pull(skb, sizeof(*h)))
+		goto out;
+	h = (const struct inic_boot_hdr *)skb->data;
+	if (le32_to_cpu(h->magic) != BOOT_MAGIC)
+		goto out;
+	type = le16_to_cpu(h->command_type);
+	id = le16_to_cpu(h->command_id);
+	len = le16_to_cpu(h->length);
+	seq = le16_to_cpu(h->sequence);
+	if ((type & 0x7fff) != 0x0001 || len > BOOT_CHUNK_MAX ||
+	    skb->len < sizeof(*h) + len)
+		goto out;
+	if (!pskb_may_pull(skb, sizeof(*h) + len))
+		goto out;
+
+	spin_lock_irqsave(&boot_lock, flags);
+	if (id == boot_expect_id &&
+	    (boot_expect_any_seq || seq == boot_expect_seq) &&
+	    len == boot_expect_len) {
+		boot_ack_id = id;
+		boot_ack_seq = seq;
+		boot_ack_len = len;
+		if (len)
+			memcpy(boot_ack_payload, skb->data + sizeof(*h), len);
+		boot_ack_valid = true;
+		wake_up_interruptible(&boot_wait);
+	}
+	spin_unlock_irqrestore(&boot_lock, flags);
+out:
+	consume_skb(skb);
+	return NET_RX_SUCCESS;
+}
+
+static void inic_boot_set_expect(u16 id, u16 seq, u16 len, bool any_seq)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&boot_lock, flags);
+	boot_expect_id = id;
+	boot_expect_seq = seq;
+	boot_expect_len = len;
+	boot_expect_any_seq = any_seq;
+	boot_ack_valid = false;
+	spin_unlock_irqrestore(&boot_lock, flags);
+}
+
+static int inic_boot_wait(u16 id, u16 seq, const void *payload, u16 len,
+			  int timeout_ms, bool any_seq)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+
+	while (1) {
+		unsigned long flags;
+		bool match = false;
+		long left;
+
+		spin_lock_irqsave(&boot_lock, flags);
+		if (boot_ack_valid) {
+			match = boot_ack_id == id &&
+				(boot_expect_any_seq || boot_ack_seq == seq) &&
+				boot_ack_len == len &&
+				(!len || !memcmp(boot_ack_payload, payload, len));
+			boot_ack_valid = false;
+		}
+		spin_unlock_irqrestore(&boot_lock, flags);
+		if (match)
+			return 0;
+		left = (long)(deadline - jiffies);
+		if (left <= 0)
+			return -ETIMEDOUT;
+		if (wait_event_interruptible_timeout(boot_wait,
+						     READ_ONCE(boot_ack_valid),
+						     left) < 0)
+			return -EINTR;
+	}
+}
+
+static int inic_boot_tx(u16 id, u16 seq, const void *data, u16 len)
+{
+	struct sk_buff *skb;
+	struct ethhdr *eth;
+	struct inic_boot_hdr *h;
+	int rc;
+
+	skb = alloc_skb(ETH_HLEN + sizeof(*h) + len, GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+	eth = skb_put(skb, ETH_HLEN);
+	eth_broadcast_addr(eth->h_dest);
+	memcpy(eth->h_source, inic_boot_src, ETH_ALEN);
+	eth->h_proto = htons(BOOT_ETHERTYPE);
+	h = skb_put(skb, sizeof(*h) + len);
+	memset(h, 0, sizeof(*h));
+	h->magic = cpu_to_le32(BOOT_MAGIC);
+	h->command_type = cpu_to_le16(0x0001);
+	h->command_id = cpu_to_le16(id);
+	h->length = cpu_to_le16(len);
+	h->sequence = cpu_to_le16(seq);
+	if (len && data)
+		memcpy((u8 *)h + sizeof(*h), data, len);
+	skb->dev = inic_dev;
+	skb->protocol = htons(BOOT_ETHERTYPE);
+	skb_reset_mac_header(skb);
+	skb_reset_network_header(skb);
+	mutex_lock(&inic_tx_lock);
+	rc = dev_queue_xmit(skb);
+	mutex_unlock(&inic_tx_lock);
+	return (rc == NET_XMIT_SUCCESS || rc == NET_XMIT_DROP) ? 0 : -EIO;
+}
+
+static int inic_read_firmware(const char *path, u8 **out, size_t *out_len)
+{
+	struct file *f;
+	loff_t size, pos = 0;
+	ssize_t n;
+	u8 *buf;
+	u32 magic, body_size;
+
+	f = filp_open(path, O_RDONLY, 0);
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	size = i_size_read(file_inode(f));
+	if (size < 40 || size > 8 * 1024 * 1024) {
+		filp_close(f, NULL);
+		return -EINVAL;
+	}
+	buf = kvmalloc(size, GFP_KERNEL);
+	if (!buf) {
+		filp_close(f, NULL);
+		return -ENOMEM;
+	}
+	n = kernel_read(f, buf, size, &pos);
+	filp_close(f, NULL);
+	if (n != size) {
+		kvfree(buf);
+		return -EIO;
+	}
+	magic = get_unaligned_le32(buf + size - 40);
+	body_size = get_unaligned_le32(buf + size - 4);
+	if (magic != 0x18140801 || body_size != (u32)(size - 40)) {
+		pr_err("%s: %s is not a Boot ROM image (magic %08x size %u/%lld)\n",
+		       DRV_NAME, path, magic, body_size, (long long)(size - 40));
+		kvfree(buf);
+		return -EINVAL;
+	}
+	*out = buf;
+	*out_len = size;
+	return 0;
+}
+
+static int inic_gpio_setup(void)
+{
+	int rc;
+
+	if (reset_gpio < 0 || boot_gpio_owned)
+		return 0;
+	rc = gpio_request(reset_gpio, "inic_reset");
+	if (rc) {
+		pr_err("%s: gpio_request(%d) failed: %d\n", DRV_NAME,
+		       reset_gpio, rc);
+		return rc;
+	}
+	rc = gpio_direction_output(reset_gpio, 0);
+	if (rc) {
+		gpio_free(reset_gpio);
+		return rc;
+	}
+	boot_gpio_owned = true;
+	return 0;
+}
+
+static int inic_upload_firmware(void)
+{
+	u8 *buf;
+	size_t size, off;
+	u16 seq = 0;
+	int rc;
+
+	if (!firmware)
+		return 0;
+	if (!netif_running(inic_dev)) {
+		pr_err("%s: %s is down\n", DRV_NAME, inic_dev->name);
+		return -ENETDOWN;
+	}
+	rc = inic_read_firmware(firmware, &buf, &size);
+	if (rc)
+		return rc;
+	rc = inic_gpio_setup();
+	if (rc) {
+		kvfree(buf);
+		return rc;
+	}
+
+	WRITE_ONCE(boot_uploading, true);
+	inic_boot_set_expect(BOOT_CMD_NOTIFY, 0, 0, true);
+	if (boot_gpio_owned) {
+		gpio_set_value(reset_gpio, 0);
+		msleep(1000);
+		gpio_set_value(reset_gpio, 1);
+	}
+	pr_info("%s: waiting for BOOT_NOTIFY\n", DRV_NAME);
+	rc = inic_boot_wait(BOOT_CMD_NOTIFY, 0, NULL, 0, 4000, true);
+	if (rc) {
+		pr_err("%s: no BOOT_NOTIFY (%d)\n", DRV_NAME, rc);
+		goto out;
+	}
+
+	off = 0;
+	while (off < size - 40) {
+		u16 len = min_t(size_t, BOOT_CHUNK_MAX, size - 40 - off);
+		int attempt;
+
+		for (attempt = 0; attempt < 10; attempt++) {
+			inic_boot_set_expect(BOOT_CMD_UPLOAD, seq, len, false);
+			rc = inic_boot_tx(BOOT_CMD_UPLOAD, seq, buf + off, len);
+			if (rc)
+				break;
+			rc = inic_boot_wait(BOOT_CMD_UPLOAD, seq, buf + off, len,
+					    200, false);
+			if (!rc)
+				break;
+		}
+		if (rc) {
+			pr_err("%s: UPLOAD seq %u failed: %d\n", DRV_NAME,
+			       seq, rc);
+			goto out;
+		}
+		off += len;
+		seq++;
+	}
+	pr_info("%s: uploaded %zu bytes (%u chunks), starting firmware\n",
+		DRV_NAME, size - 40, seq);
+	rc = inic_boot_tx(BOOT_CMD_STARTUP, 0, NULL, 0);
+	if (!rc)
+		msleep(100);
+out:
+	WRITE_ONCE(boot_uploading, false);
+	kvfree(buf);
+	return rc;
+}
+
+static int __init inic_dbg_init(void)
+{
+	int rc;
+
+	skb_queue_head_init(&rx_queue);
+
+	inic_dev = dev_get_by_name(&init_net, ifname);
+	if (!inic_dev) {
+		pr_err("%s: interface %s not found\n", DRV_NAME, ifname);
+		return -ENODEV;
+	}
+
+	inic_ptype.type = htons(INIC_ETHERTYPE);
+	inic_ptype.dev = inic_dev;
+	inic_ptype.func = inic_rx;
+	dev_add_pack(&inic_ptype);
+
+	inic_boot_ptype.type = htons(BOOT_ETHERTYPE);
+	inic_boot_ptype.dev = inic_dev;
+	inic_boot_ptype.func = inic_boot_rx;
+	dev_add_pack(&inic_boot_ptype);
+
+	rc = misc_register(&inic_misc);
+	if (rc) {
+		dev_remove_pack(&inic_boot_ptype);
+		dev_remove_pack(&inic_ptype);
+		dev_put(inic_dev);
+		inic_dev = NULL;
+		return rc;
+	}
+
+	pr_info("%s: loaded on %s, ethertype 0x%04x\n",
+		DRV_NAME, inic_dev->name, INIC_ETHERTYPE);
+
+	rc = inic_upload_firmware();
+	if (rc) {
+		pr_err("%s: firmware upload failed: %d\n", DRV_NAME, rc);
+		misc_deregister(&inic_misc);
+		dev_remove_pack(&inic_boot_ptype);
+		dev_remove_pack(&inic_ptype);
+		skb_queue_purge(&rx_queue);
+		if (boot_gpio_owned) {
+			gpio_set_value(reset_gpio, 1);
+			gpio_free(reset_gpio);
+			boot_gpio_owned = false;
+		}
+		dev_put(inic_dev);
+		inic_dev = NULL;
+		return rc;
+	}
+	return 0;
+}
+
+static void __exit inic_dbg_exit(void)
+{
+	misc_deregister(&inic_misc);
+	dev_remove_pack(&inic_boot_ptype);
+	dev_remove_pack(&inic_ptype);
+	skb_queue_purge(&rx_queue);
+	if (boot_gpio_owned) {
+		gpio_set_value(reset_gpio, 1);
+		gpio_free(reset_gpio);
+		boot_gpio_owned = false;
+	}
+	if (inic_dev)
+		dev_put(inic_dev);
+	pr_info("%s: unloaded (rx=%d dropped=%d)\n",
+		DRV_NAME, atomic_read(&rx_frames), atomic_read(&rx_dropped));
+}
+
+module_init(inic_dbg_init);
+module_exit(inic_dbg_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("Easybox 904 xDSL open iNIC project");
+MODULE_DESCRIPTION("Open iNIC debug transport driver");

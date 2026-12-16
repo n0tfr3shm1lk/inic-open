@@ -1,0 +1,12 @@
+build/
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+*.order
+*.symvers
+.tmp_versions/
+Module.symvers
+modules.order
+firmware/build/
