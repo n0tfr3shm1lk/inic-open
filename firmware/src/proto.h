@@ -7,6 +7,10 @@
 struct inic_proto {
 	int (*send)(void *ctx, const inic_u8 *data, inic_u32 len);
 	void *send_ctx;
+	void (*wifi_info)(struct inic_wifi_info *info);
+	int (*mem_read)(inic_u32 addr, void *dst, inic_u32 len);
+	int (*mem_write)(inic_u32 addr, const void *src, inic_u32 len);
+	int (*eeprom_set)(const inic_u8 *data, inic_u32 len);
 	char name[16];
 	inic_u32 features;
 	inic_u32 jump_entry;

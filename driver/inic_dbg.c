@@ -51,6 +51,10 @@ static char *image;
 module_param(image, charp, 0444);
 MODULE_PARM_DESC(image, "Optional INICIMG1 second-stage image to load over the protocol");
 
+static char *eeprom;
+module_param(eeprom, charp, 0444);
+MODULE_PARM_DESC(eeprom, "Optional 512-byte Wi-Fi EEPROM image to send to firmware");
+
 static struct net_device *inic_dev;
 static struct packet_type inic_ptype;
 static DEFINE_MUTEX(inic_tx_lock);
@@ -70,6 +74,7 @@ struct inic_rsp_slot {
 	u8 type;
 	u32 seq;
 	bool valid;
+	u16 flags;
 	u32 len;
 	u8 data[INIC_MAX_PAYLOAD];
 };
@@ -130,7 +135,8 @@ static int inic_send_msg(inic_u8 type, inic_u16 flags, inic_u32 seq,
 }
 
 static int inic_request(u8 type, const void *req, u32 req_len,
-			void *rsp, u32 *rsp_len, int timeout_ms)
+			void *rsp, u32 *rsp_len, u16 *rsp_flags,
+			int timeout_ms)
 {
 	unsigned long irq;
 	u32 seq = (u32)atomic_inc_return(&tx_seq);
@@ -159,6 +165,8 @@ static int inic_request(u8 type, const void *req, u32 req_len,
 		spin_lock_irqsave(&rsp_lock, irq);
 		if (rsp_slot.valid) {
 			*rsp_len = rsp_slot.len;
+			if (rsp_flags)
+				*rsp_flags = rsp_slot.flags;
 			if (rsp_slot.len)
 				memcpy(rsp, rsp_slot.data, rsp_slot.len);
 			rc = 0;
@@ -226,6 +234,7 @@ static int inic_rx(struct sk_buff *skb, struct net_device *dev,
 		spin_lock_irqsave(&rsp_lock, irq);
 		if (rsp_slot.active && rsp_slot.seq == seq &&
 		    rsp_slot.type == type) {
+			rsp_slot.flags = flags;
 			rsp_slot.len = plen;
 			if (plen)
 				memcpy(rsp_slot.data,
@@ -715,7 +724,7 @@ static int inic_upload_image(void)
 		rsp_len = 0;
 		rc = inic_request(INIC_MSG_IMG_START, req,
 				  sizeof(struct inic_img_start),
-				  rsp, &rsp_len, 100);
+				  rsp, &rsp_len, NULL, 100);
 		if (!rc)
 			break;
 		msleep(50);
@@ -753,7 +762,7 @@ static int inic_upload_image(void)
 			rsp_len = 0;
 			rc = inic_request(INIC_MSG_IMG_DATA, req,
 					  sizeof(struct inic_img_chunk) + clen,
-					  rsp, &rsp_len, 200);
+					  rsp, &rsp_len, NULL, 200);
 			if (rc)
 				continue;
 			if (rsp_len < sizeof(struct inic_img_ack)) {
@@ -782,7 +791,7 @@ static int inic_upload_image(void)
 	}
 
 	rsp_len = 0;
-	rc = inic_request(INIC_MSG_IMG_END, NULL, 0, rsp, &rsp_len, 3000);
+	rc = inic_request(INIC_MSG_IMG_END, NULL, 0, rsp, &rsp_len, NULL, 3000);
 	if (rc) {
 		pr_err("%s: no answer to IMG_END: %d\n", DRV_NAME, rc);
 		goto out;
@@ -804,6 +813,67 @@ out:
 	kfree(rsp);
 	kfree(req);
 	kvfree(buf);
+	return rc;
+}
+
+static int inic_upload_eeprom(void)
+{
+	struct file *f;
+	loff_t size, pos = 0;
+	ssize_t n;
+	u8 *buf;
+	u8 rsp[8];
+	u32 rsp_len = 0;
+	u16 flags = 0;
+	int rc, attempt;
+
+	if (!eeprom)
+		return 0;
+	f = filp_open(eeprom, O_RDONLY, 0);
+	if (IS_ERR(f)) {
+		pr_err("%s: cannot open eeprom %s: %ld\n", DRV_NAME, eeprom,
+		       PTR_ERR(f));
+		return PTR_ERR(f);
+	}
+	size = i_size_read(file_inode(f));
+	if (size != INIC_WIFI_EEPROM_SIZE) {
+		filp_close(f, NULL);
+		pr_err("%s: %s is not %u bytes\n", DRV_NAME, eeprom,
+		       INIC_WIFI_EEPROM_SIZE);
+		return -EINVAL;
+	}
+	buf = kmalloc(size, GFP_KERNEL);
+	if (!buf) {
+		filp_close(f, NULL);
+		return -ENOMEM;
+	}
+	n = kernel_read(f, buf, size, &pos);
+	filp_close(f, NULL);
+	if (n != size) {
+		kfree(buf);
+		return -EIO;
+	}
+	for (attempt = 0; attempt < 40; attempt++) {
+		rsp_len = 0;
+		flags = 0;
+		rc = inic_request(INIC_MSG_EEPROM, buf,
+				  INIC_WIFI_EEPROM_SIZE, rsp, &rsp_len,
+				  &flags, 100);
+		if (!rc)
+			break;
+		msleep(50);
+	}
+	if (rc) {
+		pr_err("%s: EEPROM upload failed: %d\n", DRV_NAME, rc);
+	} else if (flags & INIC_F_ERR) {
+		pr_err("%s: EEPROM rejected by firmware\n", DRV_NAME);
+		rc = -EINVAL;
+	} else {
+		pr_info("%s: eeprom loaded (%u bytes, chip id 0x%04x)\n",
+			DRV_NAME, INIC_WIFI_EEPROM_SIZE,
+			inic_get_le16(buf));
+	}
+	kfree(buf);
 	return rc;
 }
 
@@ -865,6 +935,12 @@ static int __init inic_dbg_init(void)
 	rc = inic_upload_image();
 	if (rc) {
 		pr_err("%s: image upload failed: %d\n", DRV_NAME, rc);
+		inic_fail_cleanup();
+		return rc;
+	}
+	rc = inic_upload_eeprom();
+	if (rc) {
+		pr_err("%s: eeprom upload failed: %d\n", DRV_NAME, rc);
 		inic_fail_cleanup();
 		return rc;
 	}

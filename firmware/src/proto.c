@@ -18,7 +18,8 @@ void inic_proto_init(struct inic_proto *p, const char *name,
 	inic_memset(p, 0, sizeof(*p));
 	p->send = send;
 	p->send_ctx = send_ctx;
-	p->features = INIC_FEAT_LOG | INIC_FEAT_MEM | INIC_FEAT_IMG_LOAD;
+	p->features = INIC_FEAT_LOG | INIC_FEAT_MEM | INIC_FEAT_IMG_LOAD |
+		INIC_FEAT_WIFI;
 	for (i = 0; i < sizeof(p->name) - 1 && name && name[i]; i++)
 		p->name[i] = name[i];
 }
@@ -158,7 +159,7 @@ static int img_handle_end(struct inic_proto *p, inic_u32 seq)
 			   entry >= load_addr + raw_size) {
 			status = -5;
 		} else if (inic_image_unpack(img_stage, p->img_total,
-					     (void *)load_addr,
+					     (void *)(uintptr_t)load_addr,
 					     INIC_IMG_LOAD_MAX - load_addr,
 					     &info) != 0) {
 			status = -6;
@@ -231,10 +232,64 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 		return img_handle_data(p, seq, pay, plen);
 	case INIC_MSG_IMG_END:
 		return img_handle_end(p, seq);
-	case INIC_MSG_MEM_READ:
-	case INIC_MSG_MEM_WRITE:
+	case INIC_MSG_MEM_READ: {
+		inic_u32 addr, rlen;
+		int rc;
+
+		if (plen < 8 || !p->mem_read)
+			goto err;
+		addr = inic_get_le32(pay + 0);
+		rlen = inic_get_le32(pay + 4);
+		if (rlen == 0 || rlen > INIC_MAX_PAYLOAD)
+			goto err;
+		rc = p->mem_read(addr, payload, rlen);
+		if (rc)
+			goto err;
+		return inic_proto_send(p, type, INIC_F_RSP, seq, payload, rlen);
+	}
+	case INIC_MSG_MEM_WRITE: {
+		inic_u32 addr, wlen;
+		int rc;
+
+		if (plen < 8 || !p->mem_write)
+			goto err;
+		addr = inic_get_le32(pay + 0);
+		wlen = inic_get_le32(pay + 4);
+		if (wlen != plen - 8)
+			goto err;
+		rc = p->mem_write(addr, pay + 8, wlen);
+		if (rc)
+			goto err;
+		return inic_proto_send(p, type, INIC_F_RSP, seq,
+				       (const void *)0, 0);
+	}
+	case INIC_MSG_EEPROM:
+		if (plen != INIC_WIFI_EEPROM_SIZE || !p->eeprom_set ||
+		    p->eeprom_set(pay, plen) != 0)
+			goto err;
+		return inic_proto_send(p, type, INIC_F_RSP, seq,
+				       (const void *)0, 0);
+	case INIC_MSG_WIFI_INFO: {
+		struct inic_wifi_info info;
+		inic_u32 i;
+		const inic_u8 *raw = (const inic_u8 *)&info;
+
+		if (!p->wifi_info)
+			return inic_proto_send(p, type,
+					       INIC_F_RSP | INIC_F_ERR,
+					       seq, (const void *)0, 0);
+		p->wifi_info(&info);
+		for (i = 0; i < sizeof(info); i++)
+			payload[i] = raw[i];
+		return inic_proto_send(p, type, INIC_F_RSP, seq, payload,
+				       sizeof(info));
+	}
 	default:
 		return inic_proto_send(p, type, INIC_F_RSP | INIC_F_ERR,
 				       seq, (const void *)0, 0);
 	}
+
+err:
+	return inic_proto_send(p, type, INIC_F_RSP | INIC_F_ERR, seq,
+			       (const void *)0, 0);
 }

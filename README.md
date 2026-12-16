@@ -11,6 +11,8 @@ EasyBox 904 xDSL) і нового драйвера для неї.
   (`include/inic_proto.h`, `firmware/src/proto.c`);
 - мінімальний Ethernet/RGMII-транспорт на боці RT3883
   (`firmware/arch/mips/eth.c`, Frame Engine/PDMA, опитування без переривань);
+- базовий доступ до Wi‑Fi-ядра RT3883 (`firmware/src/wifi.c`): регістри MAC
+  за адресою `0x10180000` та EEPROM за `0x1F040000`, повідомлення `WIFI_INFO`;
 - мінімальний драйвер `inic_dbg`: транспорт кадрів EtherType `0x88B5`,
   `/dev/inic_dbg` і завантажувач прошивки через Boot ROM (RACFG, EtherType
   `0xFFFF`, скидання iNIC через GPIO 533);
@@ -68,14 +70,17 @@ make tools
   (з ACK і повтором) і надсилає `BOOT_STARTUP`;
 - `image` — необов’язковий образ `INICIMG1`; після старту першого етапу модуль
   передає його протоколом `IMG_START`/`IMG_DATA`/`IMG_END`, прошивка
-  розпаковує образ у RAM адаптера й переходить на `entry`.
+  розпаковує образ у RAM адаптера й переходить на `entry`;
+- `eeprom` — необов’язковий 512-байтний образ EEPROM (`iNIC_e2p.bin`); модуль
+  передає його прошивці після завантаження образу, прошивка бере звідти MAC.
 
 Другий етап з іншою базовою адресою:
 
 ```sh
 make -C firmware BUILD_DIR=build/stage2 LOAD_ADDR=0x80200000 \
     FW_NAME=inic-open-s2
-insmod /tmp/inic_dbg.ko firmware=/tmp/stage1.bin image=/tmp/stage2.img
+insmod /tmp/inic_dbg.ko firmware=/tmp/stage1.bin image=/tmp/stage2.img \
+    eeprom=/lib/firmware/iNIC/RT3883/iNIC_e2p.bin
 ```
 
 ```sh
@@ -90,6 +95,9 @@ insmod /tmp/inic_dbg.ko firmware=/tmp/inic-open.bin
 # у dmesg: waiting for BOOT_NOTIFY -> uploaded 3408 bytes -> starting firmware
 inicctl listen 1       # LOG від прошивки
 inicctl hello          # name=inic-open, proto_version=1
+inicctl wifi           # chipset/revision/MAC з EEPROM
+inicctl rd 0x10181000 16   # читання фізичної пам’яті iNIC
+inicctl wr 0x100000 4 deadbeef   # запис фізичної пам’яті iNIC
 inicctl ping тест      # PONG
 ```
 

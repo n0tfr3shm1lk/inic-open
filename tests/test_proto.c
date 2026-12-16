@@ -19,6 +19,52 @@ static int fake_send(void *ctx, const inic_u8 *data, inic_u32 len)
 	return 0;
 }
 
+static unsigned char fake_mem[256];
+
+static int fake_mem_read(inic_u32 addr, void *dst, inic_u32 len)
+{
+	if (addr > sizeof(fake_mem) || len > sizeof(fake_mem) - addr)
+		return -1;
+	memcpy(dst, fake_mem + addr, len);
+	return 0;
+}
+
+static int fake_mem_write(inic_u32 addr, const void *src, inic_u32 len)
+{
+	if (addr > sizeof(fake_mem) || len > sizeof(fake_mem) - addr)
+		return -1;
+	memcpy(fake_mem + addr, src, len);
+	return 0;
+}
+
+static unsigned char fake_eeprom[INIC_WIFI_EEPROM_SIZE];
+static int fake_eeprom_len;
+
+static int fake_eeprom_set(const unsigned char *data, unsigned int len)
+{
+	if (len != INIC_WIFI_EEPROM_SIZE)
+		return -1;
+	memcpy(fake_eeprom, data, len);
+	fake_eeprom_len = (int)len;
+	return 0;
+}
+
+static void fake_wifi_info(struct inic_wifi_info *info)
+{
+	memset(info, 0, sizeof(*info));
+	info->chipset = 0x3883;
+	info->revision = 0x0211;
+	info->mac_csr0 = 0x38830211;
+	info->mac_sys_ctrl = 0x00000005;
+	info->mac[0] = 0x00;
+	info->mac[1] = 0xe0;
+	info->mac[2] = 0x92;
+	info->mac[3] = 0x00;
+	info->mac[4] = 0x01;
+	info->mac[5] = 0x40;
+	info->eeprom_loaded = 1;
+}
+
 static unsigned int make_req(unsigned char *buf, unsigned char type,
 			     unsigned int flags, unsigned int seq,
 			     const void *payload, unsigned int len)
@@ -61,7 +107,8 @@ int main(void)
 	if (inic_get_le32(last_tx + 36) != INIC_PROTO_VERSION)
 		return 5;
 	if (inic_get_le32(last_tx + 40) !=
-	    (INIC_FEAT_LOG | INIC_FEAT_MEM | INIC_FEAT_IMG_LOAD))
+	    (INIC_FEAT_LOG | INIC_FEAT_MEM | INIC_FEAT_IMG_LOAD |
+	     INIC_FEAT_WIFI))
 		return 6;
 	if (inic_crc32(last_tx + 20, 24) != inic_get_le32(last_tx + 16))
 		return 7;
@@ -172,6 +219,79 @@ int main(void)
 	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR))
 		return 22;
 	munmap(mem, 0x10000);
+
+	/* WIFI_INFO with hardware callback. */
+	proto.wifi_info = fake_wifi_info;
+	len = make_req(req, INIC_MSG_WIFI_INFO, INIC_F_REQ, 105, NULL, 0);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    last_tx_len != 20 + sizeof(struct inic_wifi_info) ||
+	    last_tx[5] != INIC_MSG_WIFI_INFO ||
+	    inic_get_le16(last_tx + 6) != INIC_F_RSP ||
+	    inic_get_le32(last_tx + 20) != 0x3883 ||
+	    inic_get_le32(last_tx + 24) != 0x0211 ||
+	    inic_get_le32(last_tx + 28) != 0x38830211 ||
+	    inic_get_le32(last_tx + 32) != 0x00000005 ||
+	    last_tx[36] != 0x00 || last_tx[37] != 0xe0 ||
+	    last_tx[38] != 0x92 || last_tx[39] != 0x00 ||
+	    last_tx[40] != 0x01 || last_tx[41] != 0x40 ||
+	    inic_get_le32(last_tx + 44) != 1)
+		return 23;
+	/* WIFI_INFO without callback must return ERR. */
+	proto.wifi_info = NULL;
+	len = make_req(req, INIC_MSG_WIFI_INFO, INIC_F_REQ, 106, NULL, 0);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR))
+		return 24;
+
+	/* MEM_WRITE / MEM_READ through callbacks. */
+	proto.mem_read = fake_mem_read;
+	proto.mem_write = fake_mem_write;
+	inic_put_le32(req2 + 0, 0x10);
+	inic_put_le32(req2 + 4, 4);
+	memcpy(req2 + 8, "ABCD", 4);
+	len = make_req(req, INIC_MSG_MEM_WRITE, INIC_F_REQ, 107, req2, 12);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    last_tx_len != 20 ||
+	    inic_get_le16(last_tx + 6) != INIC_F_RSP ||
+	    memcmp(fake_mem + 0x10, "ABCD", 4) != 0)
+		return 25;
+	inic_put_le32(req2 + 0, 0x10);
+	inic_put_le32(req2 + 4, 4);
+	len = make_req(req, INIC_MSG_MEM_READ, INIC_F_REQ, 108, req2, 8);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    last_tx_len != 24 ||
+	    inic_get_le16(last_tx + 6) != INIC_F_RSP ||
+	    memcmp(last_tx + 20, "ABCD", 4) != 0)
+		return 26;
+	inic_put_le32(req2 + 0, 0xF0);
+	inic_put_le32(req2 + 4, 0x20);
+	len = make_req(req, INIC_MSG_MEM_READ, INIC_F_REQ, 109, req2, 8);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR))
+		return 27;
+	inic_put_le32(req2 + 0, 0x10);
+	inic_put_le32(req2 + 4, 0);
+	len = make_req(req, INIC_MSG_MEM_READ, INIC_F_REQ, 110, req2, 8);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR))
+		return 28;
+
+	/* EEPROM upload. */
+	proto.eeprom_set = fake_eeprom_set;
+	for (unsigned int i = 0; i < INIC_WIFI_EEPROM_SIZE; i++)
+		req2[i] = (unsigned char)(i * 3 + 1);
+	len = make_req(req, INIC_MSG_EEPROM, INIC_F_REQ, 111, req2,
+		       INIC_WIFI_EEPROM_SIZE);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    last_tx_len != 20 ||
+	    inic_get_le16(last_tx + 6) != INIC_F_RSP ||
+	    fake_eeprom_len != (int)INIC_WIFI_EEPROM_SIZE ||
+	    memcmp(fake_eeprom, req2, INIC_WIFI_EEPROM_SIZE) != 0)
+		return 29;
+	len = make_req(req, INIC_MSG_EEPROM, INIC_F_REQ, 112, req2, 16);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR))
+		return 30;
 
 	printf("test_proto: ok\n");
 	return 0;

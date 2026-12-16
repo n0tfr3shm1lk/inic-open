@@ -32,6 +32,8 @@ enum inic_msg_type {
 	INIC_MSG_IMG_START  = 8,
 	INIC_MSG_IMG_DATA   = 9,
 	INIC_MSG_IMG_END    = 10,
+	INIC_MSG_WIFI_INFO  = 11,
+	INIC_MSG_EEPROM     = 12,
 };
 
 #define INIC_F_REQ   0x0001
@@ -58,6 +60,7 @@ struct inic_hello {
 #define INIC_FEAT_LOG      0x00000001
 #define INIC_FEAT_MEM      0x00000002
 #define INIC_FEAT_IMG_LOAD 0x00000004
+#define INIC_FEAT_WIFI     0x00000008
 
 struct inic_mem_req {
 	inic_u32 addr;
@@ -106,6 +109,23 @@ struct inic_img_result {
 	inic_u32 raw_size;
 	inic_u32 raw_crc32;
 } __packed;
+
+/*
+ * Wi-Fi hardware information reported by the firmware.
+ *
+ * chipset/revision come from MAC_CSR0, mac_sys_ctrl is the raw MAC_SYS_CTRL
+ * register and mac is the factory MAC address stored in EEPROM.
+ */
+#define INIC_WIFI_EEPROM_SIZE 512u
+
+struct inic_wifi_info {
+	inic_u32 chipset;
+	inic_u32 revision;
+	inic_u32 mac_csr0;
+	inic_u32 mac_sys_ctrl;
+	inic_u8  mac[8];
+	inic_u32 eeprom_loaded;
+};
 
 static inline inic_u16 inic_get_le16(const inic_u8 *p)
 {
