@@ -1,0 +1,704 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * Minimal open-system 802.11 access point (see ap.h).
+ *
+ * The frame formats follow IEEE 802.11-2016 clauses 9 (frame formats) and
+ * 11 (MLME: authentication, association). Nothing in this file touches
+ * hardware registers.
+ */
+#include "ap.h"
+#include "util.h"
+
+/* Frame control: byte 0 = version(2) | type(2) | subtype(4). */
+#define FC_TYPE_MGMT 0
+#define FC_TYPE_DATA 2
+
+#define ST_ASSOC_REQ    0
+#define ST_ASSOC_RESP   1
+#define ST_REASSOC_REQ  2
+#define ST_REASSOC_RESP 3
+#define ST_PROBE_REQ    4
+#define ST_PROBE_RESP   5
+#define ST_BEACON       8
+#define ST_DISASSOC     10
+#define ST_AUTH         11
+#define ST_DEAUTH       12
+
+#define MGMT_HDR_LEN 24u
+#define LLC_SNAP_LEN 8u
+
+#define EID_SSID      0
+#define EID_RATES     1
+#define EID_DS_PARAM  3
+#define EID_TIM       5
+#define EID_ERP       42
+#define EID_EXT_RATES 50
+
+#define CAP_ESS 0x0001u
+
+#define REASON_LEAVING 3u
+
+#define STA_F_OFDM 0x01u /* station supports 12 Mbit/s OFDM */
+
+/* Rates in units of 500 kbit/s; bit 7 marks a basic rate. */
+static const inic_u8 rates_bg[] = { 0x82, 0x84, 0x8b, 0x96,
+				    0x0c, 0x12, 0x18, 0x24 };
+static const inic_u8 rates_bg_ext[] = { 0x30, 0x48, 0x60, 0x6c };
+static const inic_u8 rates_a[] = { 0x8c, 0x12, 0x98, 0x24,
+				   0xb0, 0x48, 0x60, 0x6c };
+
+static const inic_u8 bcast_addr[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+
+static inic_u8 tx_scratch[INIC_AP_FRAME_MAX];
+static inic_u8 eth_scratch[INIC_AP_DATA_MAX];
+
+static int is_group(const inic_u8 *a)
+{
+	return a[0] & 1;
+}
+
+static int mac_eq(const inic_u8 *a, const inic_u8 *b)
+{
+	return inic_memcmp(a, b, 6) == 0;
+}
+
+static inic_u32 mgmt_rate(const struct inic_ap *ap)
+{
+	return ap->band5 ? INIC_AP_TX_RATE_OFDM_6M : INIC_AP_TX_RATE_CCK_1M;
+}
+
+/* ---- information elements ------------------------------------------ */
+
+static inic_u8 *put_ie(inic_u8 *p, inic_u8 id, const inic_u8 *d, inic_u8 len)
+{
+	*p++ = id;
+	*p++ = len;
+	if (len)
+		inic_memcpy(p, d, len);
+	return p + len;
+}
+
+/*
+ * Find an element. Returns a pointer to its body or NULL; a truncated
+ * element list ends the search instead of reading past the buffer.
+ */
+static const inic_u8 *find_ie(const inic_u8 *ie, inic_u32 len, inic_u8 id,
+			      inic_u8 *ielen)
+{
+	while (len >= 2) {
+		inic_u8 l = ie[1];
+
+		if ((inic_u32)l + 2 > len)
+			return (const inic_u8 *)0;
+		if (ie[0] == id) {
+			*ielen = l;
+			return ie + 2;
+		}
+		ie += 2 + l;
+		len -= 2 + l;
+	}
+	return (const inic_u8 *)0;
+}
+
+static int rate_in(const inic_u8 *tab, inic_u32 n, inic_u8 r)
+{
+	inic_u32 i;
+
+	for (i = 0; i < n; i++)
+		if ((tab[i] & 0x7f) == r)
+			return 1;
+	return 0;
+}
+
+static int ap_rate_known(const struct inic_ap *ap, inic_u8 r)
+{
+	if (ap->band5)
+		return rate_in(rates_a, sizeof(rates_a), r);
+	return rate_in(rates_bg, sizeof(rates_bg), r) ||
+	       rate_in(rates_bg_ext, sizeof(rates_bg_ext), r);
+}
+
+/*
+ * Scan the rate elements of an (re)association request. Returns the number
+ * of rates in common with the BSS and sets *flags (STA_F_*).
+ */
+static inic_u32 scan_rates(const struct inic_ap *ap, const inic_u8 *ie,
+			   inic_u32 len, inic_u8 *flags)
+{
+	static const inic_u8 ids[2] = { EID_RATES, EID_EXT_RATES };
+	inic_u32 common = 0, k, i;
+
+	*flags = 0;
+	for (k = 0; k < 2; k++) {
+		inic_u8 rl = 0;
+		const inic_u8 *r = find_ie(ie, len, ids[k], &rl);
+
+		if (!r)
+			continue;
+		for (i = 0; i < rl; i++) {
+			inic_u8 v = r[i] & 0x7f;
+
+			if (ap_rate_known(ap, v))
+				common++;
+			if (v == 0x18)
+				*flags |= STA_F_OFDM;
+		}
+	}
+	return common;
+}
+
+/* ---- frame builders -------------------------------------------------- */
+
+static inic_u8 *put_mgmt_hdr(const struct inic_ap *ap, inic_u8 *b,
+			     inic_u8 subtype, const inic_u8 *da)
+{
+	b[0] = (inic_u8)(subtype << 4);
+	b[1] = 0;
+	b[2] = 0; /* duration is filled in by the MAC */
+	b[3] = 0;
+	inic_memcpy(b + 4, da, 6);
+	inic_memcpy(b + 10, ap->mac, 6);
+	inic_memcpy(b + 16, ap->mac, 6); /* BSSID */
+	b[22] = 0; /* sequence control, see ap_set_seq() */
+	b[23] = 0;
+	return b + MGMT_HDR_LEN;
+}
+
+static void ap_set_seq(struct inic_ap *ap, inic_u8 *frame)
+{
+	ap->seq = (inic_u16)((ap->seq + 1) & 0x0fff);
+	inic_put_le16(frame + 22, (inic_u16)(ap->seq << 4));
+}
+
+inic_u32 inic_ap_build_beacon(const struct inic_ap *ap, inic_u8 *buf,
+			      inic_u32 max, int probe_resp,
+			      const inic_u8 *da)
+{
+	inic_u8 *p;
+	inic_u8 tmp[4];
+
+	if (max < 128)
+		return 0;
+	p = put_mgmt_hdr(ap, buf, probe_resp ? ST_PROBE_RESP : ST_BEACON,
+			 probe_resp ? da : bcast_addr);
+	inic_memset(p, 0, 8); /* timestamp, inserted by hardware */
+	p += 8;
+	inic_put_le16(p, (inic_u16)ap->beacon_int);
+	p += 2;
+	inic_put_le16(p, CAP_ESS);
+	p += 2;
+
+	if (ap->hidden && !probe_resp)
+		p = put_ie(p, EID_SSID, ap->ssid, 0);
+	else
+		p = put_ie(p, EID_SSID, ap->ssid, ap->ssid_len);
+
+	if (ap->band5) {
+		p = put_ie(p, EID_RATES, rates_a, sizeof(rates_a));
+	} else {
+		p = put_ie(p, EID_RATES, rates_bg, sizeof(rates_bg));
+		tmp[0] = (inic_u8)ap->channel;
+		p = put_ie(p, EID_DS_PARAM, tmp, 1);
+	}
+	if (!probe_resp) {
+		tmp[0] = 0; /* DTIM count */
+		tmp[1] = 1; /* DTIM period */
+		tmp[2] = 0; /* bitmap control */
+		tmp[3] = 0; /* empty partial virtual bitmap */
+		p = put_ie(p, EID_TIM, tmp, 4);
+	}
+	if (!ap->band5) {
+		tmp[0] = 0; /* no non-ERP stations, no protection */
+		p = put_ie(p, EID_ERP, tmp, 1);
+		p = put_ie(p, EID_EXT_RATES, rates_bg_ext,
+			   sizeof(rates_bg_ext));
+	}
+	return (inic_u32)(p - buf);
+}
+
+static int ap_send_mgmt(struct inic_ap *ap, inic_u32 len, inic_u32 flags)
+{
+	ap_set_seq(ap, tx_scratch);
+	if (!ap->ops.tx)
+		return -4;
+	return ap->ops.tx(tx_scratch, len, mgmt_rate(ap), flags);
+}
+
+static void send_auth(struct inic_ap *ap, const inic_u8 *da, inic_u16 alg,
+		      inic_u16 seq, inic_u16 status)
+{
+	inic_u8 *p = put_mgmt_hdr(ap, tx_scratch, ST_AUTH, da);
+
+	inic_put_le16(p, alg);
+	inic_put_le16(p + 2, seq);
+	inic_put_le16(p + 4, status);
+	ap_send_mgmt(ap, MGMT_HDR_LEN + 6, INIC_WIFI_TXF_ACK);
+}
+
+static void send_assoc_resp(struct inic_ap *ap, const inic_u8 *da,
+			    int reassoc, inic_u16 status, inic_u16 aid)
+{
+	inic_u8 *p = put_mgmt_hdr(ap, tx_scratch,
+				  reassoc ? ST_REASSOC_RESP : ST_ASSOC_RESP,
+				  da);
+
+	inic_put_le16(p, CAP_ESS);
+	inic_put_le16(p + 2, status);
+	inic_put_le16(p + 4, status ? 0 : (inic_u16)(aid | 0xc000u));
+	p += 6;
+	if (ap->band5) {
+		p = put_ie(p, EID_RATES, rates_a, sizeof(rates_a));
+	} else {
+		p = put_ie(p, EID_RATES, rates_bg, sizeof(rates_bg));
+		p = put_ie(p, EID_EXT_RATES, rates_bg_ext,
+			   sizeof(rates_bg_ext));
+	}
+	ap_send_mgmt(ap, (inic_u32)(p - tx_scratch), INIC_WIFI_TXF_ACK);
+}
+
+static void send_deauth(struct inic_ap *ap, const inic_u8 *da, inic_u16 reason)
+{
+	inic_u8 *p = put_mgmt_hdr(ap, tx_scratch, ST_DEAUTH, da);
+
+	inic_put_le16(p, reason);
+	ap_send_mgmt(ap, MGMT_HDR_LEN + 2,
+		     is_group(da) ? 0 : INIC_WIFI_TXF_ACK);
+}
+
+/* ---- station table --------------------------------------------------- */
+
+static struct inic_ap_sta *sta_find(struct inic_ap *ap, const inic_u8 *mac)
+{
+	inic_u32 i;
+
+	for (i = 0; i < INIC_AP_MAX_STA; i++)
+		if (ap->sta[i].state && mac_eq(ap->sta[i].mac, mac))
+			return &ap->sta[i];
+	return (struct inic_ap_sta *)0;
+}
+
+/*
+ * Return the entry of a known station or a new one. When the table is
+ * full the least recently used station that never finished association
+ * is evicted; associated stations are never evicted.
+ */
+static struct inic_ap_sta *sta_alloc(struct inic_ap *ap, const inic_u8 *mac)
+{
+	struct inic_ap_sta *s = sta_find(ap, mac), *victim = (void *)0;
+	inic_u32 i;
+
+	if (s)
+		return s;
+	for (i = 0; i < INIC_AP_MAX_STA; i++) {
+		if (!ap->sta[i].state) {
+			victim = &ap->sta[i];
+			break;
+		}
+		if (ap->sta[i].state == INIC_AP_STA_AUTH &&
+		    (!victim || ap->sta[i].last < victim->last))
+			victim = &ap->sta[i];
+	}
+	if (!victim)
+		return victim;
+	inic_memset(victim, 0, sizeof(*victim));
+	inic_memcpy(victim->mac, mac, 6);
+	return victim;
+}
+
+static inic_u16 sta_aid(const struct inic_ap *ap, const struct inic_ap_sta *s)
+{
+	return (inic_u16)((s - ap->sta) + 1);
+}
+
+/* ---- management frames ----------------------------------------------- */
+
+static void rx_probe_req(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
+{
+	const inic_u8 *ie = f + MGMT_HDR_LEN;
+	inic_u32 ielen = len - MGMT_HDR_LEN, n;
+	inic_u8 sl = 0;
+	const inic_u8 *ssid;
+
+	if (!is_group(f + 4) && !mac_eq(f + 4, ap->mac))
+		return;
+	if (!is_group(f + 16) && !mac_eq(f + 16, ap->mac))
+		return;
+	if (is_group(f + 10))
+		return;
+
+	ssid = find_ie(ie, ielen, EID_SSID, &sl);
+	if (ssid && sl) {
+		if (sl != ap->ssid_len || inic_memcmp(ssid, ap->ssid, sl))
+			return;
+	} else if (ap->hidden) {
+		return; /* a hidden BSS does not answer wildcard probes */
+	}
+
+	n = inic_ap_build_beacon(ap, tx_scratch, sizeof(tx_scratch), 1, f + 10);
+	if (!n)
+		return;
+	ap_send_mgmt(ap, n, INIC_WIFI_TXF_ACK | INIC_WIFI_TXF_TS);
+}
+
+static void rx_auth(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
+{
+	const inic_u8 *sa = f + 10;
+	struct inic_ap_sta *s;
+	inic_u16 alg, seq;
+
+	if (len < MGMT_HDR_LEN + 6)
+		return;
+	alg = inic_get_le16(f + MGMT_HDR_LEN);
+	seq = inic_get_le16(f + MGMT_HDR_LEN + 2);
+
+	if (alg != 0) {
+		send_auth(ap, sa, alg, 2, IEEE80211_STATUS_AUTH_ALG);
+		return;
+	}
+	if (seq != 1) {
+		send_auth(ap, sa, alg, 2, IEEE80211_STATUS_AUTH_SEQ);
+		return;
+	}
+	s = sta_alloc(ap, sa);
+	if (!s) {
+		send_auth(ap, sa, alg, 2, IEEE80211_STATUS_AP_FULL);
+		return;
+	}
+	s->state = INIC_AP_STA_AUTH; /* a new auth also drops an old assoc */
+	s->flags = 0;
+	s->last = ap->clock;
+	send_auth(ap, sa, 0, 2, IEEE80211_STATUS_SUCCESS);
+}
+
+static void rx_assoc_req(struct inic_ap *ap, const inic_u8 *f, inic_u32 len,
+			 int reassoc)
+{
+	const inic_u8 *sa = f + 10;
+	inic_u32 off = MGMT_HDR_LEN + 4 + (reassoc ? 6 : 0);
+	struct inic_ap_sta *s = sta_find(ap, sa);
+	const inic_u8 *ssid;
+	inic_u8 sl = 0, flags = 0;
+
+	if (len < off)
+		return;
+	if (!s) {
+		/* Class 2 frame from a station that never authenticated. */
+		send_deauth(ap, sa, IEEE80211_REASON_CLASS2);
+		return;
+	}
+
+	ssid = find_ie(f + off, len - off, EID_SSID, &sl);
+	if (!ssid || sl != ap->ssid_len || inic_memcmp(ssid, ap->ssid, sl)) {
+		send_assoc_resp(ap, sa, reassoc, IEEE80211_STATUS_UNSPECIFIED,
+				0);
+		return;
+	}
+	if (!scan_rates(ap, f + off, len - off, &flags)) {
+		send_assoc_resp(ap, sa, reassoc, IEEE80211_STATUS_RATES, 0);
+		return;
+	}
+	s->state = INIC_AP_STA_ASSOC;
+	s->flags = flags;
+	s->last = ap->clock;
+	send_assoc_resp(ap, sa, reassoc, IEEE80211_STATUS_SUCCESS,
+			sta_aid(ap, s));
+}
+
+static void rx_mgmt(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
+{
+	inic_u8 sub = (inic_u8)(f[0] >> 4);
+	struct inic_ap_sta *s;
+
+	ap->rx_mgmt++;
+	if (len < MGMT_HDR_LEN)
+		return;
+	if (sub == ST_PROBE_REQ) {
+		rx_probe_req(ap, f, len);
+		return;
+	}
+	/* Everything else must be addressed to this BSS. */
+	if (!mac_eq(f + 4, ap->mac) || !mac_eq(f + 16, ap->mac) ||
+	    is_group(f + 10))
+		return;
+
+	switch (sub) {
+	case ST_AUTH:
+		rx_auth(ap, f, len);
+		break;
+	case ST_ASSOC_REQ:
+		rx_assoc_req(ap, f, len, 0);
+		break;
+	case ST_REASSOC_REQ:
+		rx_assoc_req(ap, f, len, 1);
+		break;
+	case ST_DEAUTH:
+		s = sta_find(ap, f + 10);
+		if (s)
+			inic_memset(s, 0, sizeof(*s));
+		break;
+	case ST_DISASSOC:
+		s = sta_find(ap, f + 10);
+		if (s && s->state == INIC_AP_STA_ASSOC)
+			s->state = INIC_AP_STA_AUTH;
+		break;
+	default:
+		break;
+	}
+}
+
+/* ---- data frames ----------------------------------------------------- */
+
+static inic_u32 be16(const inic_u8 *p)
+{
+	return ((inic_u32)p[0] << 8) | p[1];
+}
+
+int inic_ap_tx_eth(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
+{
+	const inic_u8 *dst;
+	struct inic_ap_sta *s = (struct inic_ap_sta *)0;
+	inic_u8 *b = tx_scratch;
+	inic_u32 rate, flags, total;
+	int rc;
+
+	if (!ap->running)
+		return -1;
+	if (len < 14 || len > INIC_AP_DATA_MAX || be16(eth + 12) < 0x0600)
+		return -2;
+
+	dst = eth;
+	if (!is_group(dst)) {
+		s = sta_find(ap, dst);
+		if (!s || s->state != INIC_AP_STA_ASSOC)
+			return -3;
+	}
+
+	b[0] = 0x08; /* data */
+	b[1] = 0x02; /* FromDS */
+	b[2] = 0;
+	b[3] = 0;
+	inic_memcpy(b + 4, dst, 6);       /* RA = DA */
+	inic_memcpy(b + 10, ap->mac, 6);  /* TA = BSSID */
+	inic_memcpy(b + 16, eth + 6, 6);  /* SA */
+	ap_set_seq(ap, b);
+	b[24] = 0xaa; /* LLC/SNAP */
+	b[25] = 0xaa;
+	b[26] = 0x03;
+	b[27] = 0;
+	b[28] = 0;
+	b[29] = 0;
+	b[30] = eth[12];
+	b[31] = eth[13];
+	inic_memcpy(b + MGMT_HDR_LEN + LLC_SNAP_LEN, eth + 14, len - 14);
+	total = MGMT_HDR_LEN + LLC_SNAP_LEN + (len - 14);
+
+	if (s) {
+		rate = (ap->band5 || (s->flags & STA_F_OFDM)) ?
+		       INIC_AP_TX_RATE_OFDM_12M : 3u /* CCK 11M */;
+		flags = INIC_WIFI_TXF_ACK;
+	} else {
+		rate = mgmt_rate(ap);
+		flags = 0;
+	}
+	rc = ap->ops.tx ? ap->ops.tx(b, total, rate, flags) : -4;
+	if (rc) {
+		ap->dropped++;
+		return -4;
+	}
+	ap->tx_data++;
+	if (s)
+		s->tx_frames++;
+	return 0;
+}
+
+static void rx_data(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
+{
+	inic_u8 sub = (inic_u8)(f[0] >> 4), flags = f[1];
+	const inic_u8 *da, *sa, *p;
+	struct inic_ap_sta *s;
+	inic_u32 hdr, plen, elen;
+
+	if (len < MGMT_HDR_LEN || (flags & 0x03) != 0x01) {
+		ap->dropped++; /* only ToDS frames are meaningful for an AP */
+		return;
+	}
+	if (!mac_eq(f + 4, ap->mac))
+		return;
+	sa = f + 10;
+	da = f + 16;
+
+	s = sta_find(ap, sa);
+	if (!s || s->state != INIC_AP_STA_ASSOC) {
+		send_deauth(ap, sa, IEEE80211_REASON_CLASS3);
+		ap->dropped++;
+		return;
+	}
+	s->last = ap->clock;
+	s->rx_frames++;
+	if (sub & 0x04)
+		return; /* null/poll frames carry no data */
+	if (flags & 0x40) {
+		ap->dropped++; /* protected frame, encryption not supported */
+		return;
+	}
+
+	hdr = MGMT_HDR_LEN;
+	if (sub & 0x08)
+		hdr += 2; /* QoS control */
+	if ((sub & 0x08) && (flags & 0x80))
+		hdr += 4; /* HT control */
+	if (len < hdr + LLC_SNAP_LEN) {
+		ap->dropped++;
+		return;
+	}
+	p = f + hdr;
+	if (p[0] != 0xaa || p[1] != 0xaa || p[2] != 0x03 || p[3] || p[4] ||
+	    p[5]) {
+		ap->dropped++;
+		return;
+	}
+	plen = len - hdr - LLC_SNAP_LEN;
+	elen = 14 + plen;
+	if (elen > INIC_AP_DATA_MAX) {
+		ap->dropped++;
+		return;
+	}
+
+	inic_memcpy(eth_scratch, da, 6);
+	inic_memcpy(eth_scratch + 6, sa, 6);
+	eth_scratch[12] = p[6];
+	eth_scratch[13] = p[7];
+	inic_memcpy(eth_scratch + 14, p + LLC_SNAP_LEN, plen);
+	ap->rx_data++;
+
+	if (!is_group(da)) {
+		struct inic_ap_sta *d = sta_find(ap, da);
+
+		if (d && d->state == INIC_AP_STA_ASSOC) {
+			/* Both stations are in this BSS: relay on the air. */
+			inic_ap_tx_eth(ap, eth_scratch, elen);
+			return;
+		}
+	} else {
+		/* Group frames also go back to the other stations. */
+		inic_ap_tx_eth(ap, eth_scratch, elen);
+	}
+	if (ap->ops.to_host)
+		ap->ops.to_host(eth_scratch, elen);
+}
+
+void inic_ap_rx(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
+{
+	inic_u8 type;
+
+	if (!ap->running || len < 10 || (f[0] & 0x03))
+		return;
+	ap->clock++;
+	type = (inic_u8)((f[0] >> 2) & 0x03);
+	if (type == FC_TYPE_MGMT)
+		rx_mgmt(ap, f, len);
+	else if (type == FC_TYPE_DATA)
+		rx_data(ap, f, len);
+}
+
+/* ---- control ----------------------------------------------------------- */
+
+void inic_ap_init(struct inic_ap *ap, const struct inic_ap_ops *ops,
+		  const inic_u8 mac[6])
+{
+	inic_memset(ap, 0, sizeof(*ap));
+	if (ops)
+		inic_memcpy(&ap->ops, ops, sizeof(ap->ops));
+	inic_memcpy(ap->mac, mac, 6);
+}
+
+void inic_ap_stop(struct inic_ap *ap)
+{
+	if (!ap->running)
+		return;
+	/* Tell everybody to leave before the beacon goes away. */
+	send_deauth(ap, bcast_addr, REASON_LEAVING);
+	if (ap->ops.beacon_stop)
+		ap->ops.beacon_stop();
+	ap->running = 0;
+	inic_memset(ap->sta, 0, sizeof(ap->sta));
+}
+
+int inic_ap_start(struct inic_ap *ap, inic_u32 channel, inic_u32 beacon_int,
+		  inic_u32 flags, const inic_u8 *ssid, inic_u32 ssid_len,
+		  inic_u32 *beacon_int_out)
+{
+	inic_u32 n;
+
+	if (!ssid || ssid_len == 0 || ssid_len > INIC_AP_MAX_SSID ||
+	    channel == 0 || channel > 255)
+		return -2;
+	if (beacon_int == 0)
+		beacon_int = INIC_AP_BEACON_DEFAULT_TU;
+	if (beacon_int < INIC_AP_BEACON_MIN_TU ||
+	    beacon_int > INIC_AP_BEACON_MAX_TU)
+		return -2;
+
+	inic_ap_stop(ap);
+	if (ap->ops.set_channel && ap->ops.set_channel((int)channel))
+		return -3;
+
+	inic_memset(ap->sta, 0, sizeof(ap->sta));
+	inic_memset(ap->ssid, 0, sizeof(ap->ssid));
+	inic_memcpy(ap->ssid, ssid, ssid_len);
+	ap->ssid_len = (inic_u8)ssid_len;
+	ap->hidden = (flags & INIC_AP_F_HIDDEN) ? 1 : 0;
+	ap->channel = channel;
+	ap->band5 = channel > 14;
+	ap->beacon_int = beacon_int;
+
+	n = inic_ap_build_beacon(ap, tx_scratch, sizeof(tx_scratch), 0,
+				 (const inic_u8 *)0);
+	if (!n || !ap->ops.beacon_set ||
+	    ap->ops.beacon_set(tx_scratch, n, beacon_int, ap->band5))
+		return -4;
+
+	ap->running = 1;
+	if (beacon_int_out)
+		*beacon_int_out = beacon_int;
+	return 0;
+}
+
+inic_u32 inic_ap_status(const struct inic_ap *ap, inic_u8 *out, inic_u32 max)
+{
+	struct inic_ap_status_hdr h;
+	inic_u8 *p = out;
+	inic_u32 i, nsta = 0;
+
+	for (i = 0; i < INIC_AP_MAX_STA; i++)
+		if (ap->sta[i].state)
+			nsta++;
+	if (max < sizeof(h) + nsta * sizeof(struct inic_ap_sta_info))
+		return 0;
+
+	inic_put_le32(p + 0, ap->running);
+	inic_put_le32(p + 4, ap->running ? ap->channel : 0);
+	inic_memset(p + 8, 0, 8);
+	inic_memcpy(p + 8, ap->mac, 6);
+	inic_put_le32(p + 16, ap->running ? ap->beacon_int : 0);
+	inic_put_le32(p + 20, nsta);
+	inic_put_le32(p + 24, ap->rx_mgmt);
+	inic_put_le32(p + 28, ap->rx_data);
+	inic_put_le32(p + 32, ap->tx_data);
+	inic_put_le32(p + 36, ap->dropped);
+	p += sizeof(h);
+
+	for (i = 0; i < INIC_AP_MAX_STA; i++) {
+		const struct inic_ap_sta *s = &ap->sta[i];
+
+		if (!s->state)
+			continue;
+		inic_memcpy(p, s->mac, 6);
+		inic_put_le16(p + 6, sta_aid(ap, s));
+		inic_put_le32(p + 8, s->state);
+		inic_put_le32(p + 12, s->rx_frames);
+		inic_put_le32(p + 16, s->tx_frames);
+		p += sizeof(struct inic_ap_sta_info);
+	}
+	return (inic_u32)(p - out);
+}

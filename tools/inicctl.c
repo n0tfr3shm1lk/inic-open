@@ -25,10 +25,14 @@ static const char *msg_name(unsigned int type)
 	case INIC_MSG_WIFI_INFO: return "WIFI_INFO";
 	case INIC_MSG_WIFI_INIT: return "WIFI_INIT";
 	case INIC_MSG_WIFI_CHANNEL: return "WIFI_CHANNEL";
+	case INIC_MSG_WIFI_TX: return "WIFI_TX";
+	case INIC_MSG_WIFI_RX: return "WIFI_RX";
 	case INIC_MSG_EEPROM: return "EEPROM";
 	default: return "?";
 	}
 }
+
+static int last_rx_empty;
 
 static int read_frame(int fd, int timeout_ms)
 {
@@ -68,6 +72,13 @@ static int read_frame(int fd, int timeout_ms)
 		return 1;
 	}
 
+	if (type == INIC_MSG_WIFI_RX &&
+	    len == sizeof(struct inic_wifi_rx_rsp) &&
+	    inic_get_le32(pay) != 0) {
+		last_rx_empty = 1;
+		return 0;
+	}
+
 	printf("%s flags=0x%04x seq=%u len=%u\n",
 	       msg_name(type), flags, seq, len);
 	if (type == INIC_MSG_HELLO && len >= sizeof(struct inic_hello)) {
@@ -103,6 +114,31 @@ static int read_frame(int fd, int timeout_ms)
 		printf("  rfcsr8: 0x%02x\n", inic_get_le32(pay + 56));
 		printf("  rfcsr9: 0x%02x\n", inic_get_le32(pay + 60));
 		printf("  bbp66: 0x%02x\n", inic_get_le32(pay + 64));
+	} else if (type == INIC_MSG_WIFI_TX &&
+		   len >= sizeof(struct inic_wifi_tx_rsp)) {
+		printf("  status: %d\n", (int)inic_get_le32(pay + 0));
+		printf("  dtx: %u\n", inic_get_le32(pay + 4));
+		printf("  tx_fifo: 0x%08x\n", inic_get_le32(pay + 8));
+	} else if (type == INIC_MSG_WIFI_RX &&
+		   len >= sizeof(struct inic_wifi_rx_rsp)) {
+		unsigned int flen = inic_get_le32(pay + 4);
+		const unsigned char *f = pay + sizeof(struct inic_wifi_rx_rsp);
+
+		printf("  status: %d\n", (int)inic_get_le32(pay + 0));
+		printf("  len: %u\n", flen);
+		printf("  rxwi: %08x %08x %08x %08x %08x\n",
+		       inic_get_le32(pay + 8), inic_get_le32(pay + 12),
+		       inic_get_le32(pay + 16), inic_get_le32(pay + 20),
+		       inic_get_le32(pay + 24));
+		if (!inic_get_le32(pay + 0)) {
+			for (unsigned int i = 0; i < flen && i < len - sizeof(struct inic_wifi_rx_rsp); i++) {
+				if ((i & 15) == 0)
+					printf("  %04x:", i);
+				printf(" %02x", f[i]);
+				if ((i & 15) == 15 || i + 1 == flen)
+					putchar('\n');
+			}
+		}
 	} else if (type == INIC_MSG_WIFI_CHANNEL &&
 		   len >= sizeof(struct inic_wifi_channel_rsp)) {
 		printf("  status: %d\n", (int)inic_get_le32(pay + 0));
@@ -111,6 +147,53 @@ static int read_frame(int fd, int timeout_ms)
 		printf("  rfcsr9: 0x%02x\n", inic_get_le32(pay + 12));
 		printf("  rfcsr1: 0x%02x\n", inic_get_le32(pay + 16));
 		printf("  bbp66: 0x%02x\n", inic_get_le32(pay + 20));
+		printf("  rfcsr3: 0x%02x  rfcsr6: 0x%02x  rfcsr17: 0x%02x  rfcsr33: 0x%02x  rfcsr36: 0x%02x  rfcsr57: 0x%02x\n",
+		       inic_get_le32(pay + 24), inic_get_le32(pay + 28),
+		       inic_get_le32(pay + 32), inic_get_le32(pay + 36),
+		       inic_get_le32(pay + 40), inic_get_le32(pay + 44));
+		printf("  bbp3: 0x%02x  bbp4: 0x%02x  bbp49: 0x%02x  bbp70: 0x%02x  bbp105: 0x%02x\n",
+		       inic_get_le32(pay + 48), inic_get_le32(pay + 52),
+		       inic_get_le32(pay + 56), inic_get_le32(pay + 60),
+		       inic_get_le32(pay + 64));
+		printf("  tx_band_cfg: 0x%08x  tx_pin_cfg: 0x%08x  mac_sys_ctrl: 0x%08x\n",
+		       inic_get_le32(pay + 68), inic_get_le32(pay + 72),
+		       inic_get_le32(pay + 76));
+	} else if (type == INIC_MSG_AP_START &&
+		   len >= sizeof(struct inic_ap_start_rsp)) {
+		printf("  status: %d\n", (int)inic_get_le32(pay + 0));
+		printf("  channel: %u\n", inic_get_le32(pay + 4));
+		printf("  bssid: %02x:%02x:%02x:%02x:%02x:%02x\n", pay[8],
+		       pay[9], pay[10], pay[11], pay[12], pay[13]);
+		printf("  beacon_int: %u TU\n", inic_get_le32(pay + 16));
+	} else if (type == INIC_MSG_AP_STATUS &&
+		   len >= sizeof(struct inic_ap_status_hdr)) {
+		unsigned int nsta = inic_get_le32(pay + 20);
+		const unsigned char *st = pay + sizeof(struct inic_ap_status_hdr);
+
+		printf("  running: %u\n", inic_get_le32(pay + 0));
+		printf("  channel: %u\n", inic_get_le32(pay + 4));
+		printf("  bssid: %02x:%02x:%02x:%02x:%02x:%02x\n", pay[8],
+		       pay[9], pay[10], pay[11], pay[12], pay[13]);
+		printf("  beacon_int: %u TU\n", inic_get_le32(pay + 16));
+		printf("  rx_mgmt: %u  rx_data: %u  tx_data: %u  dropped: %u\n",
+		       inic_get_le32(pay + 24), inic_get_le32(pay + 28),
+		       inic_get_le32(pay + 32), inic_get_le32(pay + 36));
+		printf("  stations: %u\n", nsta);
+		for (unsigned int i = 0; i < nsta &&
+		     (i + 1) * sizeof(struct inic_ap_sta_info) <=
+		     len - sizeof(struct inic_ap_status_hdr); i++, st += sizeof(struct inic_ap_sta_info))
+			printf("    %02x:%02x:%02x:%02x:%02x:%02x aid=%u %s rx=%u tx=%u\n",
+			       st[0], st[1], st[2], st[3], st[4], st[5],
+			       st[6] | (st[7] << 8),
+			       inic_get_le32(st + 8) == INIC_AP_STA_ASSOC ? "assoc" : "auth",
+			       inic_get_le32(st + 12), inic_get_le32(st + 16));
+	} else if (type == INIC_MSG_AP_DATA && len == 4) {
+		printf("  status: %d\n", (int)inic_get_le32(pay));
+	} else if (type == INIC_MSG_AP_DATA && len >= 14) {
+		printf("  eth %02x:%02x:%02x:%02x:%02x:%02x <- %02x:%02x:%02x:%02x:%02x:%02x type 0x%04x, %u bytes\n",
+		       pay[0], pay[1], pay[2], pay[3], pay[4], pay[5], pay[6],
+		       pay[7], pay[8], pay[9], pay[10], pay[11],
+		       (pay[12] << 8) | pay[13], len);
 	} else if (len > 0) {
 		printf("  ");
 		for (unsigned int i = 0; i < len; i++) {
@@ -135,7 +218,7 @@ int main(int argc, char **argv)
 
 	if (argc < 2) {
 		fprintf(stderr,
-			"usage: %s ping [text] | hello | wifi | wifi-init | channel <n> | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
+			"usage: %s ping [text] | hello | wifi | wifi-init | channel <n> | tx <hex> [rate] [flags] | rx [tries] | ap-start <ch> <ssid> [hidden] [tu] | ap-stop | ap-status | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
 			argv[0]);
 		return 2;
 	}
@@ -276,6 +359,141 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		rc = read_frame(fd, 5000);
+		close(fd);
+		return rc;
+	}
+
+	if (strcmp(cmd, "ap-start") == 0) {
+		unsigned long ch, bi = 0, flags = 0;
+		size_t slen;
+		int rc;
+
+		if (argc < 4) {
+			fprintf(stderr,
+				"usage: %s ap-start <channel> <ssid> [hidden] [beacon_tu]\n",
+				argv[0]);
+			close(fd);
+			return 2;
+		}
+		ch = strtoul(argv[2], NULL, 0);
+		slen = strlen(argv[3]);
+		if (slen == 0 || slen > INIC_AP_MAX_SSID) {
+			fprintf(stderr, "ssid must be 1..%u bytes\n", INIC_AP_MAX_SSID);
+			close(fd);
+			return 2;
+		}
+		for (int i = 4; i < argc; i++) {
+			if (strcmp(argv[i], "hidden") == 0)
+				flags |= INIC_AP_F_HIDDEN;
+			else
+				bi = strtoul(argv[i], NULL, 0);
+		}
+		memset(buf, 0, sizeof(struct inic_ap_start_req) + 1);
+		buf[0] = INIC_MSG_AP_START;
+		inic_put_le32(buf + 1, (unsigned int)ch);
+		inic_put_le32(buf + 5, (unsigned int)bi);
+		inic_put_le32(buf + 9, (unsigned int)flags);
+		inic_put_le32(buf + 13, (unsigned int)slen);
+		memcpy(buf + 17, argv[3], slen);
+		if (write(fd, buf, 1 + sizeof(struct inic_ap_start_req)) !=
+		    (ssize_t)(1 + sizeof(struct inic_ap_start_req))) {
+			perror("write");
+			close(fd);
+			return 1;
+		}
+		rc = read_frame(fd, 5000);
+		close(fd);
+		return rc;
+	}
+
+	if (strcmp(cmd, "ap-stop") == 0 || strcmp(cmd, "ap-status") == 0) {
+		int rc;
+
+		buf[0] = strcmp(cmd, "ap-stop") == 0 ? INIC_MSG_AP_STOP :
+							 INIC_MSG_AP_STATUS;
+		if (write(fd, buf, 1) != 1) {
+			perror("write");
+			close(fd);
+			return 1;
+		}
+		rc = read_frame(fd, 5000);
+		close(fd);
+		return rc;
+	}
+
+	if (strcmp(cmd, "tx") == 0) {
+		const char *hex;
+		size_t hlen, nbytes;
+		unsigned long rate = 0, flags;
+		int rc;
+
+		if (argc < 3) {
+			fprintf(stderr, "usage: %s tx <hexframe> [rate] [flags]\n", argv[0]);
+			close(fd);
+			return 2;
+		}
+		hex = argv[2];
+		hlen = strlen(hex);
+		if ((hlen & 1) || hlen == 0 || hlen / 2 > 512 ||
+		    hlen / 2 + 8 > INIC_MAX_PAYLOAD) {
+			fprintf(stderr, "bad hex frame\n");
+			close(fd);
+			return 2;
+		}
+		nbytes = hlen / 2;
+		for (size_t i = 0; i < nbytes; i++) {
+			unsigned int v;
+			if (sscanf(hex + 2 * i, "%2x", &v) != 1) {
+				fprintf(stderr, "bad hex frame\n");
+				close(fd);
+				return 2;
+			}
+			buf[9 + i] = (unsigned char)v;
+		}
+		if (argc >= 4)
+			rate = strtoul(argv[3], NULL, 0);
+		if (argc >= 5)
+			flags = strtoul(argv[4], NULL, 0);
+		else
+			flags = (buf[9 + 4] & 1) ? 0 : 1;
+		buf[0] = INIC_MSG_WIFI_TX;
+		inic_put_le32(buf + 1, (unsigned int)rate);
+		inic_put_le32(buf + 5, (unsigned int)flags);
+		if (write(fd, buf, 9 + nbytes) != (ssize_t)(9 + nbytes)) {
+			perror("write");
+			close(fd);
+			return 1;
+		}
+		rc = read_frame(fd, 5000);
+		close(fd);
+		return rc;
+	}
+
+	if (strcmp(cmd, "rx") == 0) {
+		int tries = argc >= 3 ? atoi(argv[2]) : 1;
+		int rc = 0;
+
+		if (tries < 1)
+			tries = 1;
+		for (int i = 0; i < tries; i++) {
+			buf[0] = INIC_MSG_WIFI_RX;
+			if (write(fd, buf, 1) != 1) {
+				perror("write");
+				rc = 1;
+				break;
+			}
+			last_rx_empty = 0;
+			rc = read_frame(fd, 2000);
+			if (rc)
+				break;
+			if (!last_rx_empty)
+				break;
+			usleep(5000);
+		}
+		if (rc == 0 && last_rx_empty) {
+			fprintf(stderr, "no frame\n");
+			rc = 1;
+		}
 		close(fd);
 		return rc;
 	}

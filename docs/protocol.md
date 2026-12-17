@@ -178,6 +178,88 @@ RT3883 (66/69/70/73/62/63/64), RFCSR 1/6/8/9/11/12/13/30/31/32/34/36/39/44/45
 драйвер повідомленням `EEPROM`. Прошивка зберігає його в RAM і бере MAC
 із нього.
 
+## Точка доступу (AP)
+
+Прошивка містить мінімальну 802.11 AP (`firmware/src/ap.c`): відкрита
+автентифікація, асоціація, probe response, апаратні beacon-кадри та міст між
+802.11 і Ethernet. Шар не звертається до регістрів напряму, лише формує й
+розбирає кадри, тому його перевіряє host-тест `tests/test_ap.c`.
+
+| Тип | Значення | Запит | Відповідь |
+|-----|----------|-------|-----------|
+| `AP_START`  | 17 | `inic_ap_start_req` (48 байт) | `inic_ap_start_rsp` |
+| `AP_STOP`   | 18 | порожній | порожня |
+| `AP_STATUS` | 19 | порожній | `inic_ap_status_hdr` + `nsta` x `inic_ap_sta_info` |
+| `AP_DATA`   | 20 | Ethernet-кадр у повітря | `s32 status` |
+
+```c
+struct inic_ap_start_req {      /* всі поля little-endian */
+    u32 channel;                /* 1..14 (2.4 ГГц) або 36.. (5 ГГц) */
+    u32 beacon_int;             /* TU по 1024 мкс; 0 = 100; 20..1000 */
+    u32 flags;                  /* INIC_AP_F_HIDDEN = 1: порожній SSID у beacon */
+    u32 ssid_len;               /* 1..32 */
+    u8  ssid[32];
+};
+struct inic_ap_start_rsp { s32 status; u32 channel; u8 bssid[8]; u32 beacon_int; };
+struct inic_ap_status_hdr {     /* зміщення: 0 running, 4 channel, 8 bssid[8], */
+    u32 running, channel;       /* 16 beacon_int, 20 nsta, 24 rx_mgmt, 28 rx_data, */
+    u8  bssid[8];               /* 32 tx_data, 36 dropped */
+    u32 beacon_int, nsta, rx_mgmt, rx_data, tx_data, dropped;
+};
+struct inic_ap_sta_info { u8 mac[6]; u16 aid; u32 state; u32 rx_frames; u32 tx_frames; };
+```
+
+Коди `status` для `AP_START`: `-2` неправильний параметр, `-3` канал
+відхилено радіо, `-4` не вдалося встановити beacon, `-5` у прошивку ще не
+завантажено EEPROM (звідти береться MAC/BSSID). `AP_DATA`: `-1` AP не запущена,
+`-2` некоректний кадр, `-3` невідома станція, `-4` помилка передачі.
+
+Кадри `AP_DATA` у напрямку адаптер -> хост приходять без запиту
+(`INIC_F_RSP`, `seq = 0`, як `LOG`) і містять Ethernet-кадр від асоційованої
+станції. Через `INIC_MAX_PAYLOAD = 1024` кадр має бути не більший за 1024
+байти, тому MTU через цей канал близько 1000 байт.
+
+Порядок запуску: `EEPROM` (MAC) -> `WIFI_INIT` -> `AP_START`. `AP_START` сам
+викликає вибір каналу. Поки AP запущена, прошивка сама вичитує кільце RX, тож
+`WIFI_RX` більше не підходить для ручного читання кадрів.
+
+```sh
+inicctl wifi-init
+inicctl ap-start 6 mynet            # 2.4 ГГц, SSID "mynet"
+inicctl ap-start 36 mynet hidden 200  # 5 ГГц, прихований SSID, beacon кожні 200 TU
+inicctl ap-status
+inicctl listen 10                   # кадри AP_DATA від станцій
+inicctl ap-stop
+```
+
+### Що реалізовано
+
+- Beacon (SSID, швидкості, DS Parameter Set, TIM, ERP) через апаратний
+  TBTT-таймер: шаблон лежить у beacon-пам'яті MAC (`inic_wifi_beacon_set`,
+  за `rt2800_write_beacon`/`rt2800_config_intf`).
+- Probe request -> probe response (прихована мережа відповідає лише на
+  запит із точним SSID).
+- Open System authentication, (re)association з AID, перевірка SSID і
+  швидкостей; deauth/disassoc від станції.
+- Клас 2/3: кадр від неавтентифікованої/неасоційованої станції викликає
+  deauth з причиною 6/7.
+- Дані ToDS -> Ethernet (LLC/SNAP), Ethernet -> FromDS; пересилання між
+  станціями всередині BSS без участі хоста; broadcast іде і хосту, і в ефір.
+- Таблиця на 16 станцій; коли вона заповнена, витісняється найдавніша
+  станція, що лише автентифікувалась. Асоційовані ніколи не витісняються.
+
+### Обмеження
+
+- Немає шифрування (WEP/WPA/WPA2): мережа відкрита, захищені кадри
+  відкидаються.
+- Лише legacy-швидкості (802.11b/g/a), без HT/VHT. Немає адаптації швидкості:
+  unicast іде на OFDM 12 Мбіт/с (або CCK 11 Мбіт/с для станцій без OFDM), а
+  broadcast на найнижчій обов'язковій.
+- Немає power save: TIM порожній, кадри для сплячих станцій не буферизуються.
+- Немає таймаутів неактивності: станція зникає лише після deauth/disassoc,
+  повторної автентифікації або `AP_STOP`.
+- Одна мережа (один BSSID), HT40 вимкнено.
+
 ## Приклад обміну
 
 ```

@@ -27,8 +27,12 @@ EasyBox 904 xDSL) і нового драйвера для неї.
 - MIPS-прошивка з точкою входу `0x80001000` (`firmware/arch/mips`,
   `firmware/src/main.c`).
 
-Функції Wi‑Fi (802.11, MLME, робота з радіо) ще не реалізовані. Це наступний
-етап.
+- мінімальна 802.11 точка доступу (`firmware/src/ap.c`): beacon, probe,
+  open-автентифікація, асоціація, міст 802.11 <-> Ethernet, повідомлення
+  `AP_START`/`AP_STOP`/`AP_STATUS`/`AP_DATA` і команди `inicctl ap-*`.
+  Дивіться `docs/protocol.md`, розділ «Точка доступу». Шифрування (WPA2),
+  HT і power save поки що немає. Логіку перевіряють host-тести
+  (`make test`), але на залізі цей шар ще **не** запускався.
 
 ## Структура
 
@@ -37,7 +41,8 @@ include/                 спільні заголовки протоколу т
 firmware/                код прошивки для адаптера (MIPS32 little-endian)
   arch/mips/             стартовий код, лінкер-скрипт, Ethernet-транспорт
   src/image.c, lzss.c    розпакування образу прошивки
-  src/proto.c            обробка кадрів від драйвера (HELLO, PING, LOG)
+  src/proto.c            обробка кадрів від драйвера (HELLO, PING, LOG, WIFI_*, AP_*)
+  src/ap.c               802.11 AP: beacon, MLME, міст 802.11 <-> Ethernet
   src/main.c             точка входу прошивки та слабкі HAL-хуки
 driver/                  Linux-модуль inic_dbg (транспорт і завантажувач)
 tools/                   inic_image.py, inic_bootimg.py, inicctl.c, inic_boot.c
@@ -131,5 +136,6 @@ $CC -static -O2 -o inic_boot tools/inic_boot.c
 
 ## Далі
 
-1. Драйвер Wi‑Fi і реалізація 802.11 у прошивці (MLME, радіо, сканування).
+1. Перевірка AP на залізі, потім WPA2-PSK, HT, power save, таймаути станцій;
+   сканування та режим станції; драйвер Wi‑Fi на боці хоста.
 2. Інтеграція в стандартний OpenWrt (`/etc/config/wireless`, netifd, LuCI).

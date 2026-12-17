@@ -20,5 +20,12 @@ int inic_wifi_set_eeprom(const inic_u8 *data, inic_u32 len);
 void inic_wifi_get_info(struct inic_wifi_info *info);
 int inic_wifi_init(void);
 int inic_wifi_set_channel(int channel);
+int inic_wifi_tx(const struct inic_wifi_tx_req *req, const inic_u8 *frame,
+		 inic_u32 len, struct inic_wifi_tx_rsp *rsp);
+int inic_wifi_rx(struct inic_wifi_rx_rsp *rsp, inic_u8 *frame, inic_u32 maxlen);
+int inic_wifi_beacon_set(const inic_u8 *frame, inic_u32 len,
+			 inic_u32 interval_tu, int band5);
+void inic_wifi_beacon_stop(void);
+int inic_wifi_get_mac(inic_u8 mac[6]);
 
 #endif

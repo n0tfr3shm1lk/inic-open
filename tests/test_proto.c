@@ -82,11 +82,98 @@ static int fake_wifi_set_channel(int channel)
 	return fake_set_channel_rc;
 }
 
+static unsigned char fake_tx_frame[512];
+static unsigned int fake_tx_len;
+static int fake_tx_fail;
+static int fake_rx_has_frame;
+
+static int fake_wifi_tx(const struct inic_wifi_tx_req *req,
+			const unsigned char *frame, unsigned int len,
+			struct inic_wifi_tx_rsp *rsp)
+{
+	(void)req;
+	if (len > sizeof(fake_tx_frame))
+		return -2;
+	memcpy(fake_tx_frame, frame, len);
+	fake_tx_len = len;
+	rsp->status = fake_tx_fail ? -3 : 0;
+	rsp->dtx = fake_tx_fail ? 0 : 1;
+	rsp->tx_fifo = 0x00010021;
+	return 0;
+}
+
+static int fake_wifi_rx(struct inic_wifi_rx_rsp *rsp, unsigned char *frame,
+			unsigned int maxlen)
+{
+	memset(rsp, 0, sizeof(*rsp));
+	if (!fake_rx_has_frame) {
+		rsp->status = -1;
+		return 0;
+	}
+	if (maxlen < 4)
+		return -2;
+	frame[0] = 0x50;
+	frame[1] = 0x00;
+	frame[2] = 0x11;
+	frame[3] = 0x22;
+	rsp->status = 0;
+	rsp->len = 4;
+	rsp->rxwi0 = 0x000400aa;
+	rsp->rxwi1 = 0x00800000;
+	rsp->rxwi2 = 0x00ff00ff;
+	rsp->rxwi3 = 0;
+	rsp->rxwi4 = 0;
+	return 0;
+}
+
 static int fake_wifi_init_rc;
 
 static int fake_wifi_init(void)
 {
 	return fake_wifi_init_rc;
+}
+
+
+static int fake_ap_rc;
+static unsigned int fake_ap_ch, fake_ap_bi, fake_ap_flags, fake_ap_ssid_len;
+static unsigned char fake_ap_ssid[40];
+static unsigned int fake_ap_eth_len;
+
+static int fake_ap_start(inic_u32 channel, inic_u32 beacon_int, inic_u32 flags,
+			 const inic_u8 *ssid, inic_u32 ssid_len,
+			 inic_u8 bssid[6], inic_u32 *beacon_int_out)
+{
+	fake_ap_ch = channel;
+	fake_ap_bi = beacon_int;
+	fake_ap_flags = flags;
+	fake_ap_ssid_len = ssid_len;
+	memcpy(fake_ap_ssid, ssid, ssid_len);
+	if (fake_ap_rc)
+		return fake_ap_rc;
+	memcpy(bssid, "\x00\x11\x22\x33\x44\x55", 6);
+	*beacon_int_out = beacon_int ? beacon_int : 100;
+	return 0;
+}
+
+static int fake_ap_stop(void)
+{
+	return fake_ap_rc;
+}
+
+static inic_u32 fake_ap_status(inic_u8 *out, inic_u32 max)
+{
+	(void)max;
+	if (fake_ap_rc)
+		return 0;
+	memset(out, 0xa5, 40);
+	return 40;
+}
+
+static int fake_ap_tx_eth(const inic_u8 *eth, inic_u32 len)
+{
+	(void)eth;
+	fake_ap_eth_len = len;
+	return fake_ap_rc;
 }
 
 static unsigned int make_req(unsigned char *buf, unsigned char type,
@@ -327,6 +414,61 @@ int main(void)
 	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR))
 		return 36;
 
+	/* WIFI_TX success and timeout. */
+	proto.wifi_tx = fake_wifi_tx;
+	fake_tx_fail = 0;
+	inic_put_le32(req2 + 0, 1);
+	inic_put_le32(req2 + 4, 0);
+	memcpy(req2 + 8, "0123456789", 10);
+	len = make_req(req, INIC_MSG_WIFI_TX, INIC_F_REQ, 119, req2, 18);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    last_tx_len != 20 + sizeof(struct inic_wifi_tx_rsp) ||
+	    last_tx[5] != INIC_MSG_WIFI_TX ||
+	    inic_get_le16(last_tx + 6) != INIC_F_RSP ||
+	    inic_get_le32(last_tx + 20) != 0 ||
+	    inic_get_le32(last_tx + 24) != 1 ||
+	    inic_get_le32(last_tx + 28) != 0x00010021 ||
+	    fake_tx_len != 10 || memcmp(fake_tx_frame, "0123456789", 10) != 0)
+		return 37;
+	fake_tx_fail = 1;
+	len = make_req(req, INIC_MSG_WIFI_TX, INIC_F_REQ, 120, req2, 18);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR) ||
+	    inic_get_le32(last_tx + 20) != (unsigned int)-3)
+		return 38;
+	proto.wifi_tx = NULL;
+	len = make_req(req, INIC_MSG_WIFI_TX, INIC_F_REQ, 121, req2, 18);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR))
+		return 39;
+	/* WIFI_RX: no frame, frame, no callback. */
+	proto.wifi_rx = fake_wifi_rx;
+	fake_rx_has_frame = 0;
+	len = make_req(req, INIC_MSG_WIFI_RX, INIC_F_REQ, 122, NULL, 0);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    last_tx_len != 20 + sizeof(struct inic_wifi_rx_rsp) ||
+	    last_tx[5] != INIC_MSG_WIFI_RX ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR) ||
+	    inic_get_le32(last_tx + 20) != (unsigned int)-1)
+		return 40;
+	fake_rx_has_frame = 1;
+	len = make_req(req, INIC_MSG_WIFI_RX, INIC_F_REQ, 123, NULL, 0);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    last_tx_len != 20 + sizeof(struct inic_wifi_rx_rsp) + 4 ||
+	    inic_get_le16(last_tx + 6) != INIC_F_RSP ||
+	    inic_get_le32(last_tx + 20) != 0 ||
+	    inic_get_le32(last_tx + 24) != 4 ||
+	    inic_get_le32(last_tx + 28) != 0x000400aa ||
+	    inic_get_le32(last_tx + 32) != 0x00800000 ||
+	    inic_get_le32(last_tx + 36) != 0x00ff00ff ||
+	    inic_get_le32(last_tx + 48) != 0x22110050)
+		return 41;
+	proto.wifi_rx = NULL;
+	len = make_req(req, INIC_MSG_WIFI_RX, INIC_F_REQ, 124, NULL, 0);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR))
+		return 42;
+
 	/* MEM_WRITE / MEM_READ through callbacks. */
 	proto.mem_read = fake_mem_read;
 	proto.mem_write = fake_mem_write;
@@ -376,6 +518,96 @@ int main(void)
 	if (inic_proto_handle(&proto, req, len) != 0 ||
 	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR))
 		return 30;
+
+
+	/* AP_START: parameters reach the hook, BSSID comes back. */
+	proto.ap_start = fake_ap_start;
+	proto.ap_stop = fake_ap_stop;
+	proto.ap_status = fake_ap_status;
+	proto.ap_tx_eth = fake_ap_tx_eth;
+	fake_ap_rc = 0;
+	memset(req2, 0, 48);
+	inic_put_le32(req2 + 0, 11);
+	inic_put_le32(req2 + 4, 0);
+	inic_put_le32(req2 + 8, INIC_AP_F_HIDDEN);
+	inic_put_le32(req2 + 12, 6);
+	memcpy(req2 + 16, "mynet!", 6);
+	len = make_req(req, INIC_MSG_AP_START, INIC_F_REQ, 125, req2,
+		       sizeof(struct inic_ap_start_req));
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    last_tx_len != 20 + sizeof(struct inic_ap_start_rsp) ||
+	    last_tx[5] != INIC_MSG_AP_START ||
+	    inic_get_le16(last_tx + 6) != INIC_F_RSP ||
+	    inic_get_le32(last_tx + 20) != 0 ||
+	    inic_get_le32(last_tx + 24) != 11 ||
+	    memcmp(last_tx + 28, "\x00\x11\x22\x33\x44\x55", 6) != 0 ||
+	    inic_get_le32(last_tx + 36) != 100 ||
+	    fake_ap_ch != 11 || fake_ap_flags != INIC_AP_F_HIDDEN ||
+	    fake_ap_ssid_len != 6 || memcmp(fake_ap_ssid, "mynet!", 6) != 0)
+		return 43;
+	/* Hook failure becomes an ERR response carrying the status. */
+	fake_ap_rc = -3;
+	len = make_req(req, INIC_MSG_AP_START, INIC_F_REQ, 126, req2,
+		       sizeof(struct inic_ap_start_req));
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR) ||
+	    inic_get_le32(last_tx + 20) != (unsigned int)-3)
+		return 44;
+	fake_ap_rc = 0;
+	/* Bad SSID length and truncated request are rejected before the hook. */
+	fake_ap_ch = 0;
+	inic_put_le32(req2 + 12, 33);
+	len = make_req(req, INIC_MSG_AP_START, INIC_F_REQ, 127, req2,
+		       sizeof(struct inic_ap_start_req));
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR) || fake_ap_ch != 0)
+		return 45;
+	len = make_req(req, INIC_MSG_AP_START, INIC_F_REQ, 128, req2, 16);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR) ||
+	    last_tx_len != 20)
+		return 46;
+	/* AP_STOP / AP_STATUS. */
+	len = make_req(req, INIC_MSG_AP_STOP, INIC_F_REQ, 129, NULL, 0);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    last_tx[5] != INIC_MSG_AP_STOP ||
+	    inic_get_le16(last_tx + 6) != INIC_F_RSP || last_tx_len != 20)
+		return 47;
+	len = make_req(req, INIC_MSG_AP_STATUS, INIC_F_REQ, 130, NULL, 0);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    last_tx_len != 60 || last_tx[20] != 0xa5 ||
+	    inic_get_le16(last_tx + 6) != INIC_F_RSP)
+		return 48;
+	/* AP_DATA hands the Ethernet frame over and reports the status. */
+	memset(req2, 0x42, 100);
+	len = make_req(req, INIC_MSG_AP_DATA, INIC_F_REQ, 131, req2, 100);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    fake_ap_eth_len != 100 || last_tx_len != 24 ||
+	    inic_get_le16(last_tx + 6) != INIC_F_RSP ||
+	    inic_get_le32(last_tx + 20) != 0)
+		return 49;
+	fake_ap_rc = -3;
+	len = make_req(req, INIC_MSG_AP_DATA, INIC_F_REQ, 132, req2, 100);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR) ||
+	    inic_get_le32(last_tx + 20) != (unsigned int)-3)
+		return 50;
+	fake_ap_rc = 0;
+	/* Without hooks every AP message answers ERR. */
+	proto.ap_start = NULL;
+	proto.ap_stop = NULL;
+	proto.ap_status = NULL;
+	proto.ap_tx_eth = NULL;
+	inic_put_le32(req2 + 12, 6);
+	len = make_req(req, INIC_MSG_AP_START, INIC_F_REQ, 133, req2,
+		       sizeof(struct inic_ap_start_req));
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR))
+		return 51;
+	len = make_req(req, INIC_MSG_AP_STOP, INIC_F_REQ, 134, NULL, 0);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR))
+		return 52;
 
 	printf("test_proto: ok\n");
 	return 0;

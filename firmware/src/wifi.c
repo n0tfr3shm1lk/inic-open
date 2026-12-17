@@ -25,10 +25,25 @@
 #define REG_RF_CSR_CFG      0x0500u
 #define REG_MAC_SYS_CTRL    0x1004u
 #define REG_BBP_CSR_CFG     0x101cu
+#define REG_MAC_ADDR_DW0    0x1008u
+#define REG_MAC_ADDR_DW1    0x100cu
+#define REG_MAC_BSSID_DW0   0x1010u
+#define REG_MAC_BSSID_DW1   0x1014u
 #define REG_MAC_STATUS_CFG  0x1200u
 #define REG_PWR_PIN_CFG     0x1204u
 #define REG_H2M_MAILBOX_CSR 0x7010u
 #define REG_H2M_BBP_AGENT   0x7028u
+#define REG_INT_SOURCE_CSR  0x0200u
+#define REG_DELAY_INT_CFG   0x0210u
+#define REG_TX_BASE_PTR2    0x0250u
+#define REG_TX_MAX_CNT2     0x0254u
+#define REG_TX_CTX_IDX2     0x0258u
+#define REG_TX_DTX_IDX2     0x025cu
+#define REG_RX_BASE_PTR     0x0290u
+#define REG_RX_MAX_CNT      0x0294u
+#define REG_RX_CRX_IDX      0x0298u
+#define REG_RX_DRX_IDX      0x029cu
+#define REG_TX_STA_FIFO     0x1718u
 
 /* MAC_SYS_CTRL fields. */
 #define MAC_SYS_CTRL_RESET_CSR  0x00000001u
@@ -37,8 +52,16 @@
 #define MAC_SYS_CTRL_ENABLE_RX  0x00000008u
 
 /* WPDMA_GLO_CFG fields. */
-#define WPDMA_GLO_CFG_TX_DMA_BUSY 0x00000002u
-#define WPDMA_GLO_CFG_RX_DMA_BUSY 0x00000008u
+#define WPDMA_GLO_CFG_ENABLE_TX_DMA 0x00000001u
+#define WPDMA_GLO_CFG_TX_DMA_BUSY   0x00000002u
+#define WPDMA_GLO_CFG_ENABLE_RX_DMA 0x00000004u
+#define WPDMA_GLO_CFG_RX_DMA_BUSY   0x00000008u
+#define WPDMA_GLO_CFG_BURST_SIZE    0x00000030u
+#define WPDMA_GLO_CFG_TX_WRITEBACK  0x00000040u
+#define WPDMA_GLO_CFG_BIG_ENDIAN    0x00000080u
+#define WPDMA_GLO_CFG_RX_HDR_SCATTER 0x0000ff00u
+#define WPDMA_GLO_CFG_HDR_SEG_LEN   0xffff0000u
+#define TX_STA_FIFO_VALID           0x00000001u
 
 /* WPDMA_RST_IDX: reset all TX queues and the RX queue. */
 #define WPDMA_RST_IDX_ALL 0x0001003fu
@@ -76,6 +99,7 @@
 
 /* Registers used for channel tuning. */
 #define REG_TX_PIN_CFG      0x1328u
+#define REG_TX_PWR_CFG_0    0x1314u
 #define REG_TX_BAND_CFG     0x132cu
 #define REG_CH_IDLE_STA     0x1130u
 #define REG_CH_BUSY_STA     0x1134u
@@ -93,9 +117,16 @@
 #define EEPROM_W_TXPOWER_A1     0x4bu
 #define EEPROM_W_TXPOWER_A2     0x65u
 #define EEPROM_W_EXT_TXPOWER_A3 0x7fu
+#define EEPROM_W_TXPOWER_BYRATE 0xa0u
 
 #define WIFI_BUSY_COUNT 100u
 #define WIFI_BUSY_DELAY 100u
+
+#define WIFI_TX_RING 4u
+#define WIFI_RX_RING 8u
+#define WIFI_TX_BUF_SIZE 2048u
+#define WIFI_RX_BUF_SIZE 2048u
+#define WIFI_RX_WI_SIZE 20u
 
 static inic_u8 wifi_eeprom[INIC_WIFI_EEPROM_SIZE];
 static inic_u32 wifi_eeprom_loaded;
@@ -110,6 +141,15 @@ static inic_u32 wifi_rfcsr8;
 static inic_u32 wifi_rfcsr9;
 static inic_u32 wifi_bbp66;
 
+/* DMA rings and buffers. They are accessed only through KSEG1. */
+static inic_u32 wifi_tx_desc[WIFI_TX_RING][4] __attribute__((aligned(64)));
+static inic_u8 wifi_tx_wi[WIFI_TX_RING][16] __attribute__((aligned(16)));
+static inic_u8 wifi_tx_buf[WIFI_TX_RING][WIFI_TX_BUF_SIZE] __attribute__((aligned(16)));
+static inic_u32 wifi_rx_desc[WIFI_RX_RING][4] __attribute__((aligned(64)));
+static inic_u8 wifi_rx_buf[WIFI_RX_RING][WIFI_RX_BUF_SIZE] __attribute__((aligned(16)));
+static inic_u32 wifi_tx_idx;
+static inic_u32 wifi_rx_idx;
+
 static void wifi_delay(volatile inic_u32 n)
 {
 	while (n--)
@@ -118,7 +158,7 @@ static void wifi_delay(volatile inic_u32 n)
 
 static void wifi_delay_us(unsigned int us)
 {
-	wifi_delay(us * 20u);
+	wifi_delay(us * 100u);
 }
 
 inic_u32 inic_wifi_reg_read(inic_u32 off)
@@ -213,7 +253,7 @@ static void wifi_rf_init_calibration(inic_u8 reg)
 	value = wifi_rfcsr_read(reg);
 	value |= 0x80;
 	wifi_rfcsr_write(reg, value);
-	wifi_delay(WIFI_BUSY_DELAY);
+	wifi_delay_us(1000);
 	value &= (inic_u8)~0x80;
 	wifi_rfcsr_write(reg, value);
 }
@@ -341,8 +381,8 @@ static void wifi_init_rfcsr_3883(void)
 	inic_u8 rfcsr;
 	unsigned int i;
 
-	/* TODO: get the actual ECO value from the SoC. */
-	const unsigned int eco = 5;
+	inic_u32 soc_cid = *(volatile inic_u32 *)UNCACHED(0x1000000cu);
+	const unsigned int eco = soc_cid & 0x0fu;
 
 	wifi_rf_init_calibration(2);
 
@@ -376,14 +416,15 @@ static void wifi_init_rfcsr_3883(void)
 
 	if (eco == 5) {
 		wifi_rfcsr_write(32, 0xd8);
-		wifi_rfcsr_write(33, 0x32);
+		wifi_rfcsr_write(33, 0x3b);
 	}
+	wifi_rfcsr_write(33, 0x3f);
 
 	rfcsr = wifi_rfcsr_read(2);
 	rfcsr &= (inic_u8)~RFCSR2_RESCAL_BP;
 	rfcsr |= RFCSR2_RESCAL_EN;
 	wifi_rfcsr_write(2, rfcsr);
-	wifi_delay(WIFI_BUSY_DELAY);
+	wifi_delay_us(1000);
 	rfcsr &= (inic_u8)~RFCSR2_RESCAL_EN;
 	wifi_rfcsr_write(2, rfcsr);
 
@@ -860,6 +901,33 @@ static inic_u32 wifi_tx_pin_cfg(int channel, int tx_chains, int rx_chains)
 	return tx_pin;
 }
 
+/* Board band switch, as in the vendor RT3883 firmware:
+ * clear CLKCFG0 bits 0 and 8, make GPIO1 bit 0 (GPIO24) an output,
+ * then drive it high for 2.4 GHz and low for 5 GHz. */
+static void wifi_band_select(int channel)
+{
+	volatile inic_u32 *clkcfg0 = (volatile inic_u32 *)UNCACHED(0x1000002cu);
+	volatile inic_u32 *gpio_mode = (volatile inic_u32 *)UNCACHED(0x10000060u);
+	volatile inic_u32 *gpio1_dir = (volatile inic_u32 *)UNCACHED(0x1000064cu);
+	volatile inic_u32 *gpio1_set = (volatile inic_u32 *)UNCACHED(0x10000654u);
+	volatile inic_u32 *gpio1_reset = (volatile inic_u32 *)UNCACHED(0x10000658u);
+	inic_u32 value;
+
+	/* The vendor firmware clears GPIO_MODE early at boot; value 0 puts
+	 * the LNA_PE_A/G pins (GPIO 32..37) into their LNA function. */
+	*gpio_mode = 0;
+
+	value = *clkcfg0;
+	value &= ~0x101u;
+	*clkcfg0 = value;
+
+	*gpio1_dir |= 1u;
+	if (channel <= 14)
+		*gpio1_set = 1u;
+	else
+		*gpio1_reset = 1u;
+}
+
 int inic_wifi_set_channel(int channel)
 {
 	const struct wifi_channel_entry *entry = 0;
@@ -883,6 +951,8 @@ int inic_wifi_set_channel(int channel)
 	}
 	if (!entry)
 		return -2;
+
+	wifi_band_select(channel);
 
 	nic_conf0 = wifi_eeprom_read16(EEPROM_W_NIC_CONF0);
 	nic_conf1 = wifi_eeprom_read16(EEPROM_W_NIC_CONF1);
@@ -1021,6 +1091,16 @@ int inic_wifi_set_channel(int channel)
 	wifi_bbp_write(64, (inic_u8)(0x37 - lna_gain));
 	wifi_bbp_write(86, rx_chains > 1 ? 0x46 : 0x00);
 
+	/* Antenna selection (rt2800_config_ant). */
+	bbp = wifi_bbp_read(1);
+	bbp = (inic_u8)((bbp & ~0x18u) |
+			((inic_u8)(tx_chains - 1) << 3));
+	wifi_bbp_write(1, bbp);
+	bbp = wifi_bbp_read(3);
+	bbp = (inic_u8)((bbp & ~0x18u) |
+			((inic_u8)(rx_chains - 1) << 3));
+	wifi_bbp_write(3, bbp);
+
 	if (channel <= 14) {
 		if (nic_conf1 & 0x0004) { /* EXTERNAL_LNA_2G */
 			wifi_bbp_write(82, 0x62);
@@ -1053,6 +1133,15 @@ int inic_wifi_set_channel(int channel)
 	inic_wifi_reg_write(REG_TX_PIN_CFG,
 			    wifi_tx_pin_cfg(channel, tx_chains, rx_chains));
 
+	/* Per-rate TX power from EEPROM (TX_PWR_CFG_0..4). */
+	for (i = 0; i < 5; i++) {
+		inic_u16 e0 = wifi_eeprom_read16(EEPROM_W_TXPOWER_BYRATE + 2 * i);
+		inic_u16 e1 = wifi_eeprom_read16(EEPROM_W_TXPOWER_BYRATE + 2 * i + 1);
+
+		reg = (inic_u32)(e0 & 0xffffu) | ((inic_u32)e1 << 16);
+		inic_wifi_reg_write(REG_TX_PWR_CFG_0 + (inic_u32)(4 * i), reg);
+	}
+
 	/* RT3883 AGC init and HT20 bandwidth. */
 	wifi_bbp_write(105, 0x34);
 	if (channel <= 14)
@@ -1061,6 +1150,9 @@ int inic_wifi_set_channel(int channel)
 		reg = (inic_u32)(0x20 + (lna_gain * 5) / 3);
 	wifi_bbp_write_with_rx_chain(66, (inic_u8)reg, rx_chains);
 	wifi_delay_us(1200);
+
+	/* HT20 on RT3883: restore the RF/baseband control value. */
+	wifi_bbp_write(105, 0x34);
 
 	bbp = wifi_bbp_read(4);
 	bbp &= (inic_u8)~0x18u; /* BBP4_BANDWIDTH = 0 (HT20) */
@@ -1083,6 +1175,341 @@ int inic_wifi_set_channel(int channel)
 	return 0;
 }
 
+static volatile inic_u32 *wifi_dma_url(const void *p)
+{
+	return (volatile inic_u32 *)(KSEG1_BASE |
+				     ((inic_u32)p & PHYS_MASK));
+}
+
+static volatile inic_u8 *wifi_dma_url8(const void *p)
+{
+	return (volatile inic_u8 *)(KSEG1_BASE |
+				    ((inic_u32)p & PHYS_MASK));
+}
+
+static inic_u32 wifi_dma_phys(const void *p)
+{
+	return (inic_u32)p & PHYS_MASK;
+}
+
+static void wifi_dma_zero(void *p, inic_u32 len)
+{
+	volatile inic_u8 *d = wifi_dma_url8(p);
+	inic_u32 i;
+
+	for (i = 0; i < len; i++)
+		d[i] = 0;
+}
+
+static void wifi_dma_init(void)
+{
+	unsigned int i;
+	volatile inic_u32 *d;
+	inic_u32 reg;
+
+	/* Stop DMA and reset the ring state. */
+	wifi_dma_zero(wifi_tx_desc, sizeof(wifi_tx_desc));
+	wifi_dma_zero(wifi_tx_wi, sizeof(wifi_tx_wi));
+	wifi_dma_zero(wifi_rx_desc, sizeof(wifi_rx_desc));
+	wifi_tx_idx = 0;
+	wifi_rx_idx = 0;
+
+	inic_wifi_reg_write(REG_WPDMA_GLO_CFG, WPDMA_GLO_CFG_TX_WRITEBACK);
+	inic_wifi_reg_write(REG_DELAY_INT_CFG, 0);
+
+	/* TX ring 2 (AC_BE). Only entry fields are pre-filled. */
+	inic_wifi_reg_write(REG_TX_BASE_PTR2, wifi_dma_phys(wifi_tx_desc));
+	inic_wifi_reg_write(REG_TX_MAX_CNT2, WIFI_TX_RING);
+	inic_wifi_reg_write(REG_TX_CTX_IDX2, 0);
+	inic_wifi_reg_write(REG_TX_DTX_IDX2, 0);
+
+	/* RX ring: each descriptor points to a receive buffer. */
+	for (i = 0; i < WIFI_RX_RING; i++) {
+		d = wifi_dma_url(wifi_rx_desc[i]);
+		d[0] = wifi_dma_phys(wifi_rx_buf[i]);
+		d[1] = ((WIFI_RX_BUF_SIZE & 0x3fffu) << 16);
+		d[2] = 0;
+		d[3] = 0;
+	}
+	inic_wifi_reg_write(REG_RX_BASE_PTR, wifi_dma_phys(wifi_rx_desc));
+	inic_wifi_reg_write(REG_RX_MAX_CNT, WIFI_RX_RING);
+	inic_wifi_reg_write(REG_RX_CRX_IDX, WIFI_RX_RING - 1);
+	inic_wifi_reg_write(REG_RX_DRX_IDX, 0);
+
+	inic_wifi_reg_write(REG_WPDMA_GLO_CFG,
+		WPDMA_GLO_CFG_TX_WRITEBACK |
+		(WPDMA_GLO_CFG_BURST_SIZE & (3u << 4)) |
+		WPDMA_GLO_CFG_ENABLE_TX_DMA |
+		WPDMA_GLO_CFG_ENABLE_RX_DMA);
+	__asm__ __volatile__("sync" ::: "memory");
+
+	/* Re-enable MAC RX after the RX ring is ready. */
+	reg = inic_wifi_reg_read(REG_MAC_SYS_CTRL);
+	reg &= ~MAC_SYS_CTRL_ENABLE_RX;
+	inic_wifi_reg_write(REG_MAC_SYS_CTRL, reg);
+	wifi_delay_us(50);
+	reg |= MAC_SYS_CTRL_ENABLE_TX | MAC_SYS_CTRL_ENABLE_RX;
+	inic_wifi_reg_write(REG_MAC_SYS_CTRL, reg);
+}
+
+int inic_wifi_tx(const struct inic_wifi_tx_req *req, const inic_u8 *frame,
+		 inic_u32 len, struct inic_wifi_tx_rsp *rsp)
+{
+	volatile inic_u32 *d;
+	volatile inic_u8 *wi, *buf;
+	inic_u32 idx, phys_wi, phys_buf, word0, word1, phymode, mcs, ack;
+	inic_u32 i, dtx, fifo = 0;
+
+	if (!wifi_inited)
+		return -1;
+	if (!req || !rsp || !frame || len < 10 || len > WIFI_TX_BUF_SIZE)
+		return -2;
+	if (wifi_channel == 0)
+		return -4;
+
+	idx = wifi_tx_idx;
+	d = wifi_dma_url(wifi_tx_desc[idx]);
+	wi = wifi_dma_url8(wifi_tx_wi[idx]);
+	buf = wifi_dma_url8(wifi_tx_buf[idx]);
+	phys_wi = wifi_dma_phys(wifi_tx_wi[idx]);
+	phys_buf = wifi_dma_phys(wifi_tx_buf[idx]);
+
+	for (i = 0; i < len; i++)
+		buf[i] = frame[i];
+	for (i = 0; i < 16; i++)
+		wi[i] = 0;
+
+	if (req->rate < 4) {
+		phymode = 0; /* CCK */
+		mcs = req->rate & 0x7f;
+	} else {
+		phymode = 1; /* OFDM */
+		mcs = (req->rate - 4) & 0x7f;
+	}
+	if (mcs > 7 && phymode == 1)
+		mcs = 7;
+	ack = req->flags & INIC_WIFI_TXF_ACK;
+
+	/* TXWI word 0: PHYMODE, MCS, TX_OP=3 (backoff), TS (TSF timestamp). */
+	word0 = (phymode << 30) | (mcs << 16) | (3u << 8);
+	if (req->flags & INIC_WIFI_TXF_TS)
+		word0 |= 1u << 3;
+	/* TXWI word 1: ACK, length, RESERVED_WCID (0xff), PID_MGMT (5). */
+	word1 = ack | (0xffu << 8) | ((len & 0x0fff) << 16) | (5u << 28);
+	wi[0] = (inic_u8)word0;
+	wi[1] = (inic_u8)(word0 >> 8);
+	wi[2] = (inic_u8)(word0 >> 16);
+	wi[3] = (inic_u8)(word0 >> 24);
+	wi[4] = (inic_u8)word1;
+	wi[5] = (inic_u8)(word1 >> 8);
+	wi[6] = (inic_u8)(word1 >> 16);
+	wi[7] = (inic_u8)(word1 >> 24);
+
+	/* TX descriptor for entry idx. */
+	d[0] = phys_wi;
+	d[1] = (len & 0x3fffu) | 0x4000u | (16u << 16);
+	d[2] = phys_buf;
+	d[3] = 0x01000000u | 0x04000000u; /* WIV=1, QSEL=2 */
+	__asm__ __volatile__("sync" ::: "memory");
+	wifi_tx_idx = (idx + 1) % WIFI_TX_RING;
+	inic_wifi_reg_write(REG_TX_CTX_IDX2, wifi_tx_idx);
+
+	dtx = idx;
+	for (i = 0; i < 20000; i++) {
+		dtx = inic_wifi_reg_read(REG_TX_DTX_IDX2);
+		if (dtx == wifi_tx_idx)
+			break;
+		wifi_delay(10);
+	}
+	for (i = 0; i < 100; i++) {
+		fifo = inic_wifi_reg_read(REG_TX_STA_FIFO);
+		if (fifo & TX_STA_FIFO_VALID)
+			break;
+		wifi_delay(10);
+	}
+
+	inic_memset(rsp, 0, sizeof(*rsp));
+	rsp->status = (dtx == wifi_tx_idx) ? 0 : -3;
+	rsp->dtx = dtx;
+	rsp->tx_fifo = fifo;
+	return 0;
+}
+
+int inic_wifi_rx(struct inic_wifi_rx_rsp *rsp, inic_u8 *frame, inic_u32 maxlen)
+{
+	volatile inic_u32 *d;
+	volatile inic_u8 *wi, *buf;
+	inic_u32 idx, w0, w1, w2, w3, w4, len, i, hdrlen = 0, pad = 0;
+	inic_u32 intr;
+
+	if (!wifi_inited)
+		return -1;
+	if (!rsp || !frame)
+		return -2;
+
+	idx = wifi_rx_idx;
+	d = wifi_dma_url(wifi_rx_desc[idx]);
+	if (!(d[1] & 0x80000000u)) {
+		inic_memset(rsp, 0, sizeof(*rsp));
+		rsp->status = -1;
+		return 0;
+	}
+
+	/* Acknowledge the RX interrupt in polling mode. */
+	intr = inic_wifi_reg_read(REG_INT_SOURCE_CSR);
+	if (intr)
+		inic_wifi_reg_write(REG_INT_SOURCE_CSR, intr);
+
+	wi = wifi_dma_url8(wifi_rx_buf[idx]);
+	buf = wi + WIFI_RX_WI_SIZE;
+	w0 = (inic_u32)wi[0] | ((inic_u32)wi[1] << 8) |
+	     ((inic_u32)wi[2] << 16) | ((inic_u32)wi[3] << 24);
+	w1 = (inic_u32)wi[4] | ((inic_u32)wi[5] << 8) |
+	     ((inic_u32)wi[6] << 16) | ((inic_u32)wi[7] << 24);
+	w2 = (inic_u32)wi[8] | ((inic_u32)wi[9] << 8) |
+	     ((inic_u32)wi[10] << 16) | ((inic_u32)wi[11] << 24);
+	w3 = (inic_u32)wi[12] | ((inic_u32)wi[13] << 8) |
+	     ((inic_u32)wi[14] << 16) | ((inic_u32)wi[15] << 24);
+	w4 = (inic_u32)wi[16] | ((inic_u32)wi[17] << 8) |
+	     ((inic_u32)wi[18] << 16) | ((inic_u32)wi[19] << 24);
+
+	len = (w0 >> 16) & 0x0fff;
+	if (len > WIFI_RX_BUF_SIZE - WIFI_RX_WI_SIZE)
+		len = WIFI_RX_BUF_SIZE - WIFI_RX_WI_SIZE;
+	if (len > maxlen)
+		len = maxlen;
+
+	/* Remove 2/4-byte L2 padding between header and payload. */
+	if (d[3] & 0x4000u) {
+		hdrlen = 24;
+		if (len >= 2) {
+			inic_u8 fc0 = buf[0];
+			if ((fc0 & 0x0c) == 0x08) /* data */
+				hdrlen += 2;
+			if (fc0 & 0x80)
+				hdrlen += 2;
+			if (fc0 & 0x03)
+				hdrlen += 2;
+		}
+		if (hdrlen > 0 && hdrlen < len) {
+			pad = (0u - hdrlen) & 3u;
+			if (pad && hdrlen + pad > len)
+				pad = 0;
+		}
+	}
+	for (i = 0; i < len; i++) {
+		if (pad && i >= hdrlen) {
+			if (i + pad < len)
+				frame[i] = buf[i + pad];
+			else
+				frame[i] = buf[i];
+		} else {
+			frame[i] = buf[i];
+		}
+	}
+	if (pad)
+		len -= pad;
+
+	/* Re-arm the RX descriptor and advance the ring. */
+	d[1] = 0;
+	__asm__ __volatile__("sync" ::: "memory");
+	inic_wifi_reg_write(REG_RX_CRX_IDX, idx);
+	wifi_rx_idx = (idx + 1) % WIFI_RX_RING;
+
+	inic_memset(rsp, 0, sizeof(*rsp));
+	rsp->status = 0;
+	rsp->len = len;
+	rsp->rxwi0 = w0;
+	rsp->rxwi1 = w1;
+	rsp->rxwi2 = w2;
+	rsp->rxwi3 = w3;
+	rsp->rxwi4 = w4;
+	return 0;
+}
+
+/*
+ * Hardware beaconing, following rt2800_write_beacon()/rt2800_config_intf():
+ * the beacon (TXWI + frame) lives in the MAC's beacon memory and the TBTT
+ * timer transmits it every beacon interval.
+ */
+#define WIFI_BEACON_SLOT_SIZE 0x200u
+#define WIFI_TXWI_SIZE 16u
+
+int inic_wifi_beacon_set(const inic_u8 *frame, inic_u32 len,
+			 inic_u32 interval_tu, int band5)
+{
+	static inic_u8 blk[WIFI_BEACON_SLOT_SIZE];
+	inic_u32 base = wifi_beacon_base(0), word0, word1, total, i, reg;
+
+	if (!wifi_inited)
+		return -1;
+	if (!frame || len < 24 || len + WIFI_TXWI_SIZE > WIFI_BEACON_SLOT_SIZE ||
+	    interval_tu < 1 || interval_tu > 0xffffu / 16u)
+		return -2;
+
+	/* Stop beaconing while the template is replaced. */
+	reg = inic_wifi_reg_read(RT_R_BCN_TIME_CFG);
+	SETF(reg, BCN_TIME_CFG_TSF_TICKING, 0);
+	SETF(reg, BCN_TIME_CFG_TBTT_ENABLE, 0);
+	SETF(reg, BCN_TIME_CFG_BEACON_GEN, 0);
+	inic_wifi_reg_write(RT_R_BCN_TIME_CFG, reg);
+
+	/*
+	 * TXWI: TS (hardware timestamp), TX_OP backoff, lowest mandatory rate
+	 * of the band; NSEQ, broadcast WCID, no ACK.
+	 */
+	word0 = (1u << 3) | (3u << 8);
+	if (band5)
+		word0 |= 1u << 30; /* OFDM 6 Mbit/s */
+	word1 = (1u << 1) | (0xffu << 8) | ((len & 0x0fffu) << 16);
+
+	inic_memset(blk, 0, sizeof(blk));
+	inic_put_le32(blk + 0, word0);
+	inic_put_le32(blk + 4, word1);
+	inic_memcpy(blk + WIFI_TXWI_SIZE, frame, len);
+	total = (WIFI_TXWI_SIZE + len + 3u) & ~3u;
+	for (i = 0; i < total; i += 4)
+		inic_wifi_reg_write(base + i, inic_get_le32(blk + i));
+
+	reg = inic_wifi_reg_read(RT_R_BCN_TIME_CFG);
+	SETF(reg, BCN_TIME_CFG_BEACON_INTERVAL, interval_tu * 16u);
+	SETF(reg, BCN_TIME_CFG_TSF_TICKING, 1);
+	SETF(reg, BCN_TIME_CFG_TSF_SYNC, 3); /* AP */
+	SETF(reg, BCN_TIME_CFG_TBTT_ENABLE, 1);
+	SETF(reg, BCN_TIME_CFG_BEACON_GEN, 1);
+	inic_wifi_reg_write(RT_R_BCN_TIME_CFG, reg);
+	return 0;
+}
+
+void inic_wifi_beacon_stop(void)
+{
+	inic_u32 reg, base = wifi_beacon_base(0), i;
+
+	if (!wifi_inited)
+		return;
+	reg = inic_wifi_reg_read(RT_R_BCN_TIME_CFG);
+	SETF(reg, BCN_TIME_CFG_TBTT_ENABLE, 0);
+	SETF(reg, BCN_TIME_CFG_BEACON_GEN, 0);
+	inic_wifi_reg_write(RT_R_BCN_TIME_CFG, reg);
+	/* Clear the TXWI so a stale beacon cannot be sent. */
+	for (i = 0; i < WIFI_TXWI_SIZE; i += 4)
+		inic_wifi_reg_write(base + i, 0);
+}
+
+/* Factory MAC; fails while no EEPROM image was supplied. */
+int inic_wifi_get_mac(inic_u8 mac[6])
+{
+	inic_u32 i, any = 0;
+
+	if (!wifi_eeprom_loaded)
+		return -1;
+	for (i = 0; i < 6; i++) {
+		mac[i] = wifi_eeprom[INIC_WIFI_EEPROM_MAC_OFFSET + i];
+		any |= mac[i];
+	}
+	return any ? 0 : -1;
+}
+
 int inic_wifi_init(void)
 {
 	inic_s32 status;
@@ -1100,9 +1527,27 @@ int inic_wifi_init(void)
 		inic_wifi_reg_write(REG_MAC_SYS_CTRL, reg);
 		wifi_delay(WIFI_BUSY_DELAY);
 
+		if (wifi_eeprom_loaded) {
+			inic_u32 mac0 = (inic_u32)wifi_eeprom[4] |
+				((inic_u32)wifi_eeprom[5] << 8) |
+				((inic_u32)wifi_eeprom[6] << 16) |
+				((inic_u32)wifi_eeprom[7] << 24);
+			inic_u32 mac1 = (inic_u32)wifi_eeprom[8] |
+				((inic_u32)wifi_eeprom[9] << 8) |
+				(0xffu << 16); /* UNICAST_TO_ME_MASK */
+			inic_u32 bssid1 = (inic_u32)wifi_eeprom[8] |
+				((inic_u32)wifi_eeprom[9] << 8) |
+				(3u << 16); /* BSS_ID_MASK */
+
+			inic_wifi_reg_write(REG_MAC_ADDR_DW0, mac0);
+			inic_wifi_reg_write(REG_MAC_ADDR_DW1, mac1);
+			inic_wifi_reg_write(REG_MAC_BSSID_DW0, mac0);
+			inic_wifi_reg_write(REG_MAC_BSSID_DW1, bssid1);
+		}
 		reg = inic_wifi_reg_read(REG_MAC_SYS_CTRL);
 		reg |= MAC_SYS_CTRL_ENABLE_TX | MAC_SYS_CTRL_ENABLE_RX;
 		inic_wifi_reg_write(REG_MAC_SYS_CTRL, reg);
+		wifi_dma_init();
 	}
 
 	wifi_inited = 1;
@@ -1144,6 +1589,20 @@ void inic_wifi_get_info(struct inic_wifi_info *info)
 		info->rfcsr1 = wifi_rfcsr1;
 		info->init_status = wifi_init_status;
 		info->mac_status = wifi_mac_status;
+		info->rfcsr3 = wifi_rfcsr_read(3);
+		info->rfcsr6 = wifi_rfcsr_read(6);
+		info->rfcsr17 = wifi_rfcsr_read(17);
+		info->rfcsr33 = wifi_rfcsr_read(33);
+		info->rfcsr36 = wifi_rfcsr_read(36);
+		info->rfcsr57 = wifi_rfcsr_read(57);
+		info->bbp3 = wifi_bbp_read(3);
+		info->bbp4 = wifi_bbp_read(4);
+		info->bbp49 = wifi_bbp_read(49);
+		info->bbp70 = wifi_bbp_read(70);
+		info->bbp105 = wifi_bbp_read(105);
+		info->tx_band_cfg = inic_wifi_reg_read(REG_TX_BAND_CFG);
+		info->tx_pin_cfg = inic_wifi_reg_read(REG_TX_PIN_CFG);
+		info->mac_sys_ctrl = inic_wifi_reg_read(REG_MAC_SYS_CTRL);
 	}
 	if (wifi_channel) {
 		info->channel = wifi_channel;

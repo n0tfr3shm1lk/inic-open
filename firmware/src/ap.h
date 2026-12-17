@@ -1,0 +1,117 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef INIC_FW_AP_H
+#define INIC_FW_AP_H
+
+#include "inic_proto.h"
+
+/*
+ * Minimal IEEE 802.11 access point for the open iNIC firmware.
+ *
+ * The layer is independent of the hardware: it only produces and consumes
+ * raw 802.11 frames through struct inic_ap_ops, so it can be tested on a
+ * host. Supported: open system authentication, association, probe
+ * responses, hardware beacons, data bridging between 802.11 and Ethernet.
+ * Not supported: encryption (WPA/WEP), power-save buffering, HT/VHT,
+ * station inactivity timeouts.
+ */
+
+#define INIC_AP_TX_RATE_CCK_1M   0u /* inic_wifi_tx rate codes */
+#define INIC_AP_TX_RATE_OFDM_6M  4u
+#define INIC_AP_TX_RATE_OFDM_12M 6u
+
+#define INIC_AP_BEACON_DEFAULT_TU 100u
+#define INIC_AP_BEACON_MIN_TU     20u
+#define INIC_AP_BEACON_MAX_TU     1000u
+
+#define INIC_AP_FRAME_MAX 1100u /* largest frame the AP builds */
+
+/* 802.11 status / reason codes used here. */
+#define IEEE80211_STATUS_SUCCESS        0u
+#define IEEE80211_STATUS_UNSPECIFIED    1u
+#define IEEE80211_STATUS_AUTH_ALG       13u
+#define IEEE80211_STATUS_AUTH_SEQ       14u
+#define IEEE80211_STATUS_AP_FULL        17u
+#define IEEE80211_STATUS_RATES          18u
+#define IEEE80211_REASON_CLASS2         6u
+#define IEEE80211_REASON_CLASS3         7u
+
+struct inic_ap_sta {
+	inic_u8  mac[6];
+	inic_u8  state; /* 0 = free, INIC_AP_STA_AUTH, INIC_AP_STA_ASSOC */
+	inic_u8  flags; /* STA_F_* in ap.c */
+	inic_u32 last; /* value of ap->clock at the last frame from the STA */
+	inic_u32 rx_frames;
+	inic_u32 tx_frames;
+};
+
+struct inic_ap_ops {
+	/* Tune the radio; returns 0 on success. */
+	int (*set_channel)(int channel);
+	/*
+	 * Send one frame. rate is an inic_wifi_tx rate code, flags are
+	 * INIC_WIFI_TXF_*. Returns 0 on success.
+	 */
+	int (*tx)(const inic_u8 *frame, inic_u32 len, inic_u32 rate,
+		  inic_u32 flags);
+	/* Install the beacon template and start hardware beaconing. */
+	int (*beacon_set)(const inic_u8 *frame, inic_u32 len,
+			  inic_u32 interval_tu, int band5);
+	void (*beacon_stop)(void);
+	/* Deliver an Ethernet frame received from a station. */
+	void (*to_host)(const inic_u8 *eth, inic_u32 len);
+};
+
+struct inic_ap {
+	struct inic_ap_ops ops;
+	inic_u8  mac[6];
+	inic_u8  running;
+	inic_u8  band5;
+	inic_u8  hidden;
+	inic_u8  ssid_len;
+	inic_u8  ssid[INIC_AP_MAX_SSID];
+	inic_u32 channel;
+	inic_u32 beacon_int;
+	inic_u32 clock;
+	inic_u16 seq;
+	inic_u32 rx_mgmt;
+	inic_u32 rx_data;
+	inic_u32 tx_data;
+	inic_u32 dropped;
+	struct inic_ap_sta sta[INIC_AP_MAX_STA];
+};
+
+void inic_ap_init(struct inic_ap *ap, const struct inic_ap_ops *ops,
+		  const inic_u8 mac[6]);
+
+/*
+ * Start (or restart) the BSS. Returns 0 or a negative code:
+ * -2 bad parameter, -3 channel rejected, -4 beacon install failed.
+ * On success *beacon_int (if not NULL) receives the interval in TU.
+ */
+int inic_ap_start(struct inic_ap *ap, inic_u32 channel, inic_u32 beacon_int,
+		  inic_u32 flags, const inic_u8 *ssid, inic_u32 ssid_len,
+		  inic_u32 *beacon_int_out);
+void inic_ap_stop(struct inic_ap *ap);
+
+/* Feed one received 802.11 frame (without FCS) into the AP. */
+void inic_ap_rx(struct inic_ap *ap, const inic_u8 *frame, inic_u32 len);
+
+/*
+ * Send an Ethernet frame to the air. Returns 0, -1 (AP not running),
+ * -2 (malformed frame), -3 (unknown destination station) or -4 (TX error).
+ */
+int inic_ap_tx_eth(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len);
+
+/* Fill an AP_STATUS response (header + stations); returns its length. */
+inic_u32 inic_ap_status(const struct inic_ap *ap, inic_u8 *out, inic_u32 max);
+
+/*
+ * Build a beacon (probe_resp = 0) or a probe response (probe_resp = 1)
+ * into buf. da is the destination for a probe response. Returns the
+ * frame length or 0 if it does not fit.
+ */
+inic_u32 inic_ap_build_beacon(const struct inic_ap *ap, inic_u8 *buf,
+			      inic_u32 max, int probe_resp,
+			      const inic_u8 *da);
+
+#endif

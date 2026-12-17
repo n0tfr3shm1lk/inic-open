@@ -36,6 +36,12 @@ enum inic_msg_type {
 	INIC_MSG_EEPROM     = 12,
 	INIC_MSG_WIFI_INIT  = 13,
 	INIC_MSG_WIFI_CHANNEL = 14,
+	INIC_MSG_WIFI_TX    = 15,
+	INIC_MSG_WIFI_RX    = 16,
+	INIC_MSG_AP_START   = 17,
+	INIC_MSG_AP_STOP    = 18,
+	INIC_MSG_AP_STATUS  = 19,
+	INIC_MSG_AP_DATA    = 20,
 };
 
 #define INIC_F_REQ   0x0001
@@ -141,7 +147,45 @@ struct inic_wifi_info {
 	inic_u32 rfcsr8;
 	inic_u32 rfcsr9;
 	inic_u32 bbp66;
+	inic_u32 rfcsr3;
+	inic_u32 rfcsr6;
+	inic_u32 rfcsr17;
+	inic_u32 rfcsr33;
+	inic_u32 rfcsr36;
+	inic_u32 rfcsr57;
+	inic_u32 bbp3;
+	inic_u32 bbp4;
+	inic_u32 bbp49;
+	inic_u32 bbp70;
+	inic_u32 bbp105;
+	inic_u32 tx_band_cfg;
+	inic_u32 tx_pin_cfg;
 };
+
+/* inic_wifi_tx_req.flags */
+#define INIC_WIFI_TXF_ACK 0x00000001u /* expect an ACK from the receiver */
+#define INIC_WIFI_TXF_TS  0x00000002u /* hardware inserts the TSF timestamp */
+
+struct inic_wifi_tx_req {
+	inic_u32 rate;
+	inic_u32 flags;
+} __packed;
+
+struct inic_wifi_tx_rsp {
+	inic_s32 status;
+	inic_u32 dtx;
+	inic_u32 tx_fifo;
+} __packed;
+
+struct inic_wifi_rx_rsp {
+	inic_s32 status;
+	inic_u32 len;
+	inic_u32 rxwi0;
+	inic_u32 rxwi1;
+	inic_u32 rxwi2;
+	inic_u32 rxwi3;
+	inic_u32 rxwi4;
+} __packed;
 
 struct inic_wifi_channel_req {
 	inic_u32 channel;
@@ -154,6 +198,78 @@ struct inic_wifi_channel_rsp {
 	inic_u32 rfcsr9;
 	inic_u32 rfcsr1;
 	inic_u32 bbp66;
+	inic_u32 rfcsr3;
+	inic_u32 rfcsr6;
+	inic_u32 rfcsr17;
+	inic_u32 rfcsr33;
+	inic_u32 rfcsr36;
+	inic_u32 rfcsr57;
+	inic_u32 bbp3;
+	inic_u32 bbp4;
+	inic_u32 bbp49;
+	inic_u32 bbp70;
+	inic_u32 bbp105;
+	inic_u32 tx_band_cfg;
+	inic_u32 tx_pin_cfg;
+	inic_u32 mac_sys_ctrl;
+} __packed;
+
+/*
+ * Access point (open system, legacy 802.11b/g or 802.11a rates).
+ *
+ * AP_START   req: struct inic_ap_start_req   rsp: struct inic_ap_start_rsp
+ * AP_STOP    req: empty                      rsp: empty (ERR flag on failure)
+ * AP_STATUS  req: empty                      rsp: struct inic_ap_status_hdr
+ *                                                 followed by nsta entries of
+ *                                                 struct inic_ap_sta_info
+ * AP_DATA    req: Ethernet frame to send to the air; rsp: s32 status
+ *            (adapter -> host: unsolicited RSP frame, seq 0, payload is the
+ *            Ethernet frame received from an associated station)
+ *
+ * Ethernet frames are limited by INIC_MAX_PAYLOAD (1024 bytes), so the
+ * effective MTU through AP_DATA is lower than 1500.
+ */
+#define INIC_AP_MAX_SSID    32u
+#define INIC_AP_MAX_STA     16u
+#define INIC_AP_F_HIDDEN    0x00000001u /* empty SSID in beacons */
+#define INIC_AP_DATA_MAX    INIC_MAX_PAYLOAD
+
+struct inic_ap_start_req {
+	inic_u32 channel;
+	inic_u32 beacon_int; /* in TU (1024 us); 0 selects the default of 100 */
+	inic_u32 flags;
+	inic_u32 ssid_len;
+	inic_u8  ssid[INIC_AP_MAX_SSID];
+} __packed;
+
+struct inic_ap_start_rsp {
+	inic_s32 status;
+	inic_u32 channel;
+	inic_u8  bssid[8];
+	inic_u32 beacon_int;
+} __packed;
+
+#define INIC_AP_STA_AUTH   1u
+#define INIC_AP_STA_ASSOC  2u
+
+struct inic_ap_sta_info {
+	inic_u8  mac[6];
+	inic_u16 aid;
+	inic_u32 state;
+	inic_u32 rx_frames;
+	inic_u32 tx_frames;
+} __packed;
+
+struct inic_ap_status_hdr {
+	inic_u32 running;
+	inic_u32 channel;
+	inic_u8  bssid[8];
+	inic_u32 beacon_int;
+	inic_u32 nsta;
+	inic_u32 rx_mgmt;
+	inic_u32 rx_data;
+	inic_u32 tx_data;
+	inic_u32 dropped;
 } __packed;
 
 static inline inic_u16 inic_get_le16(const inic_u8 *p)

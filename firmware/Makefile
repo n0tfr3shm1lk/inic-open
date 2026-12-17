@@ -20,7 +20,7 @@ ASFLAGS := $(CFLAGS)
 LDFLAGS := -nostdlib -EL -T arch/mips/linker.ld \
            -Wl,--defsym=LOAD_ADDR=$(LOAD_ADDR) -Wl,-Map,$(BUILD_DIR)/firmware.map
 
-SRCS := src/main.c src/proto.c src/image.c src/lzss.c src/util.c src/wifi.c
+SRCS := src/main.c src/proto.c src/image.c src/lzss.c src/util.c src/wifi.c src/ap.c
 OBJS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SRCS)) $(BUILD_DIR)/start.o \
         $(BUILD_DIR)/eth.o $(BUILD_DIR)/mem.o
 

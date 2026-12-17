@@ -1,0 +1,643 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ap.h"
+
+#define CHECK(cond) do { \
+	if (!(cond)) { \
+		fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+		exit(1); \
+	} \
+} while (0)
+
+/* ---- fake hardware ---------------------------------------------------- */
+
+struct tx_rec {
+	unsigned char f[INIC_AP_FRAME_MAX];
+	unsigned int len, rate, flags;
+};
+
+static struct tx_rec txq[32];
+static unsigned int ntx;
+static int fake_channel;
+static int fake_set_channel_rc;
+static int fake_tx_rc;
+static int fake_beacon_rc;
+static unsigned char beacon[256];
+static unsigned int beacon_len, beacon_int, beacon_band5, beacon_on;
+static unsigned char host_eth[2048];
+static unsigned int host_len, host_count;
+
+static int f_set_channel(int ch)
+{
+	fake_channel = ch;
+	return fake_set_channel_rc;
+}
+
+static int f_tx(const inic_u8 *frame, inic_u32 len, inic_u32 rate, inic_u32 flags)
+{
+	if (fake_tx_rc)
+		return fake_tx_rc;
+	CHECK(ntx < 32 && len <= INIC_AP_FRAME_MAX);
+	memcpy(txq[ntx].f, frame, len);
+	txq[ntx].len = len;
+	txq[ntx].rate = rate;
+	txq[ntx].flags = flags;
+	ntx++;
+	return 0;
+}
+
+static int f_beacon_set(const inic_u8 *frame, inic_u32 len, inic_u32 tu, int band5)
+{
+	if (fake_beacon_rc)
+		return fake_beacon_rc;
+	CHECK(len <= sizeof(beacon));
+	memcpy(beacon, frame, len);
+	beacon_len = len;
+	beacon_int = tu;
+	beacon_band5 = (unsigned int)band5;
+	beacon_on = 1;
+	return 0;
+}
+
+static void f_beacon_stop(void)
+{
+	beacon_on = 0;
+}
+
+static void f_to_host(const inic_u8 *eth, inic_u32 len)
+{
+	CHECK(len <= sizeof(host_eth));
+	memcpy(host_eth, eth, len);
+	host_len = len;
+	host_count++;
+}
+
+static const struct inic_ap_ops ops = {
+	.set_channel = f_set_channel,
+	.tx = f_tx,
+	.beacon_set = f_beacon_set,
+	.beacon_stop = f_beacon_stop,
+	.to_host = f_to_host,
+};
+
+static const unsigned char AP_MAC[6] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
+static const unsigned char STA_A[6] = { 0x02, 0xaa, 0xaa, 0xaa, 0xaa, 0x01 };
+static const unsigned char STA_B[6] = { 0x02, 0xbb, 0xbb, 0xbb, 0xbb, 0x02 };
+static const unsigned char BCAST[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+
+static struct inic_ap ap;
+
+static void reset_fake(void)
+{
+	ntx = 0;
+	host_count = 0;
+	host_len = 0;
+	fake_set_channel_rc = fake_tx_rc = fake_beacon_rc = 0;
+	beacon_on = 0;
+}
+
+static void start_ap(unsigned int ch, unsigned int flags)
+{
+	unsigned int bi = 0;
+
+	reset_fake();
+	inic_ap_init(&ap, &ops, AP_MAC);
+	CHECK(inic_ap_start(&ap, ch, 0, flags, (const inic_u8 *)"testnet", 7, &bi) == 0);
+	CHECK(bi == 100);
+}
+
+/* ---- frame helpers ------------------------------------------------------ */
+
+static unsigned int mk_mgmt(unsigned char *b, unsigned char subtype,
+			    const unsigned char *da, const unsigned char *sa,
+			    const unsigned char *bssid)
+{
+	memset(b, 0, 24);
+	b[0] = (unsigned char)(subtype << 4);
+	memcpy(b + 4, da, 6);
+	memcpy(b + 10, sa, 6);
+	memcpy(b + 16, bssid, 6);
+	return 24;
+}
+
+static unsigned int put_ie(unsigned char *p, unsigned char id, const void *d, unsigned char l)
+{
+	p[0] = id;
+	p[1] = l;
+	memcpy(p + 2, d, l);
+	return 2u + l;
+}
+
+static void send_auth(const unsigned char *sa, unsigned int alg, unsigned int seq)
+{
+	unsigned char f[64];
+	unsigned int n = mk_mgmt(f, 11, AP_MAC, sa, AP_MAC);
+
+	f[n++] = (unsigned char)alg;
+	f[n++] = (unsigned char)(alg >> 8);
+	f[n++] = (unsigned char)seq;
+	f[n++] = (unsigned char)(seq >> 8);
+	f[n++] = 0;
+	f[n++] = 0;
+	inic_ap_rx(&ap, f, n);
+}
+
+static const unsigned char RATES_OK[] = { 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24 };
+static const unsigned char RATES_BAD[] = { 0x01, 0x03 };
+
+static void send_assoc_ex(const unsigned char *sa, const char *ssid,
+			  const unsigned char *rates, unsigned int nrates, int reassoc)
+{
+	unsigned char f[128];
+	unsigned int n = mk_mgmt(f, reassoc ? 2 : 0, AP_MAC, sa, AP_MAC);
+
+	f[n++] = 0x01; /* capability ESS */
+	f[n++] = 0x00;
+	f[n++] = 10; /* listen interval */
+	f[n++] = 0;
+	if (reassoc) {
+		memcpy(f + n, AP_MAC, 6);
+		n += 6;
+	}
+	n += put_ie(f + n, 0, ssid, (unsigned char)strlen(ssid));
+	n += put_ie(f + n, 1, rates, (unsigned char)nrates);
+	inic_ap_rx(&ap, f, n);
+}
+
+static void send_assoc(const unsigned char *sa)
+{
+	send_assoc_ex(sa, "testnet", RATES_OK, sizeof(RATES_OK), 0);
+}
+
+static unsigned int le16(const unsigned char *p)
+{
+	return (unsigned int)p[0] | ((unsigned int)p[1] << 8);
+}
+
+static void join(const unsigned char *sa)
+{
+	send_auth(sa, 0, 1);
+	send_assoc(sa);
+	ntx = 0;
+}
+
+static void send_data(const unsigned char *sa, const unsigned char *da, unsigned char sub,
+		      unsigned char flags, const void *pl, unsigned int pllen,
+		      unsigned int ethertype)
+{
+	unsigned char f[256];
+	unsigned int n = 24;
+
+	memset(f, 0, sizeof(f));
+	f[0] = (unsigned char)(0x08 | (sub << 4));
+	f[1] = flags;
+	memcpy(f + 4, AP_MAC, 6);
+	memcpy(f + 10, sa, 6);
+	memcpy(f + 16, da, 6);
+	if (sub & 8)
+		n += 2;
+	f[n++] = 0xaa;
+	f[n++] = 0xaa;
+	f[n++] = 0x03;
+	f[n++] = 0;
+	f[n++] = 0;
+	f[n++] = 0;
+	f[n++] = (unsigned char)(ethertype >> 8);
+	f[n++] = (unsigned char)ethertype;
+	memcpy(f + n, pl, pllen);
+	inic_ap_rx(&ap, f, n + pllen);
+}
+
+static const unsigned char *find_ie(const unsigned char *p, unsigned int len,
+				    unsigned char id, unsigned char *l)
+{
+	while (len >= 2) {
+		if (p[0] == id) {
+			*l = p[1];
+			return p + 2;
+		}
+		len -= 2u + p[1];
+		p += 2u + p[1];
+	}
+	return NULL;
+}
+
+/* ---- tests ------------------------------------------------------------- */
+
+static void test_beacon_24(void)
+{
+	unsigned char l = 0;
+	const unsigned char *ie;
+
+	start_ap(6, 0);
+	CHECK(fake_channel == 6 && beacon_on && beacon_int == 100 && !beacon_band5);
+	CHECK(beacon[0] == 0x80 && beacon[1] == 0);
+	CHECK(memcmp(beacon + 4, BCAST, 6) == 0);
+	CHECK(memcmp(beacon + 10, AP_MAC, 6) == 0);
+	CHECK(memcmp(beacon + 16, AP_MAC, 6) == 0);
+	CHECK(le16(beacon + 24 + 8) == 100);
+	CHECK(le16(beacon + 24 + 10) == 0x0001);
+	ie = find_ie(beacon + 36, beacon_len - 36, 0, &l);
+	CHECK(ie && l == 7 && memcmp(ie, "testnet", 7) == 0);
+	ie = find_ie(beacon + 36, beacon_len - 36, 3, &l);
+	CHECK(ie && l == 1 && ie[0] == 6);
+	ie = find_ie(beacon + 36, beacon_len - 36, 5, &l);
+	CHECK(ie && l == 4 && ie[1] == 1);
+	ie = find_ie(beacon + 36, beacon_len - 36, 1, &l);
+	CHECK(ie && l == 8 && ie[0] == 0x82);
+	ie = find_ie(beacon + 36, beacon_len - 36, 50, &l);
+	CHECK(ie && l == 4);
+	CHECK(find_ie(beacon + 36, beacon_len - 36, 42, &l) != NULL);
+}
+
+static void test_beacon_5ghz_hidden(void)
+{
+	unsigned char l = 0;
+	const unsigned char *ie;
+
+	start_ap(36, INIC_AP_F_HIDDEN);
+	CHECK(beacon_band5 == 1);
+	ie = find_ie(beacon + 36, beacon_len - 36, 0, &l);
+	CHECK(ie && l == 0);
+	CHECK(find_ie(beacon + 36, beacon_len - 36, 3, &l) == NULL);
+	CHECK(find_ie(beacon + 36, beacon_len - 36, 50, &l) == NULL);
+	ie = find_ie(beacon + 36, beacon_len - 36, 1, &l);
+	CHECK(ie && l == 8 && ie[0] == 0x8c);
+}
+
+static void test_start_validation(void)
+{
+	unsigned int bi;
+
+	reset_fake();
+	inic_ap_init(&ap, &ops, AP_MAC);
+	CHECK(inic_ap_start(&ap, 6, 0, 0, (const inic_u8 *)"x", 0, &bi) == -2);
+	CHECK(inic_ap_start(&ap, 6, 0, 0, (const inic_u8 *)"x", 33, &bi) == -2);
+	CHECK(inic_ap_start(&ap, 0, 0, 0, (const inic_u8 *)"x", 1, &bi) == -2);
+	CHECK(inic_ap_start(&ap, 6, 5, 0, (const inic_u8 *)"x", 1, &bi) == -2);
+	CHECK(inic_ap_start(&ap, 6, 5000, 0, (const inic_u8 *)"x", 1, &bi) == -2);
+	fake_set_channel_rc = -2;
+	CHECK(inic_ap_start(&ap, 99, 0, 0, (const inic_u8 *)"x", 1, &bi) == -3);
+	CHECK(!ap.running);
+	fake_set_channel_rc = 0;
+	fake_beacon_rc = -1;
+	CHECK(inic_ap_start(&ap, 6, 0, 0, (const inic_u8 *)"x", 1, &bi) == -4);
+	CHECK(!ap.running);
+	fake_beacon_rc = 0;
+	CHECK(inic_ap_start(&ap, 6, 250, 0, (const inic_u8 *)"x", 1, &bi) == 0 && bi == 250);
+}
+
+static void test_probe(void)
+{
+	unsigned char f[96], l = 0;
+	unsigned int n;
+	const unsigned char *ie;
+
+	start_ap(6, 0);
+	/* wildcard probe */
+	n = mk_mgmt(f, 4, BCAST, STA_A, BCAST);
+	n += put_ie(f + n, 0, "", 0);
+	inic_ap_rx(&ap, f, n);
+	CHECK(ntx == 1);
+	CHECK(txq[0].f[0] == 0x50 && memcmp(txq[0].f + 4, STA_A, 6) == 0);
+	CHECK(txq[0].flags == (INIC_WIFI_TXF_ACK | INIC_WIFI_TXF_TS));
+	CHECK(txq[0].rate == INIC_AP_TX_RATE_CCK_1M);
+	ie = find_ie(txq[0].f + 36, txq[0].len - 36, 0, &l);
+	CHECK(ie && l == 7);
+	CHECK(find_ie(txq[0].f + 36, txq[0].len - 36, 5, &l) == NULL); /* no TIM */
+
+	/* directed probe for another SSID: ignored */
+	ntx = 0;
+	n = mk_mgmt(f, 4, BCAST, STA_A, BCAST);
+	n += put_ie(f + n, 0, "other", 5);
+	inic_ap_rx(&ap, f, n);
+	CHECK(ntx == 0);
+
+	/* probe addressed to another AP: ignored */
+	n = mk_mgmt(f, 4, STA_B, STA_A, STA_B);
+	n += put_ie(f + n, 0, "", 0);
+	inic_ap_rx(&ap, f, n);
+	CHECK(ntx == 0);
+
+	/* hidden BSS: wildcard ignored, direct answered */
+	start_ap(6, INIC_AP_F_HIDDEN);
+	n = mk_mgmt(f, 4, BCAST, STA_A, BCAST);
+	n += put_ie(f + n, 0, "", 0);
+	inic_ap_rx(&ap, f, n);
+	CHECK(ntx == 0);
+	n = mk_mgmt(f, 4, BCAST, STA_A, BCAST);
+	n += put_ie(f + n, 0, "testnet", 7);
+	inic_ap_rx(&ap, f, n);
+	CHECK(ntx == 1);
+	ie = find_ie(txq[0].f + 36, txq[0].len - 36, 0, &l);
+	CHECK(ie && l == 7); /* probe response reveals the SSID */
+}
+
+static void test_auth_assoc(void)
+{
+	start_ap(6, 0);
+
+	send_auth(STA_A, 0, 1);
+	CHECK(ntx == 1);
+	CHECK(txq[0].f[0] == 0xb0 && memcmp(txq[0].f + 4, STA_A, 6) == 0);
+	CHECK(le16(txq[0].f + 24) == 0 && le16(txq[0].f + 26) == 2 && le16(txq[0].f + 28) == 0);
+	CHECK(txq[0].flags & INIC_WIFI_TXF_ACK);
+
+	ntx = 0;
+	send_auth(STA_B, 1, 1); /* shared key: refused */
+	CHECK(ntx == 1 && le16(txq[0].f + 28) == 13);
+	ntx = 0;
+	send_auth(STA_B, 0, 3); /* wrong sequence */
+	CHECK(ntx == 1 && le16(txq[0].f + 28) == 14);
+	CHECK(inic_ap_status(&ap, (inic_u8[512]){ 0 }, 512) == 40 + 20); /* only A */
+
+	ntx = 0;
+	send_assoc(STA_B); /* never authenticated */
+	CHECK(ntx == 1 && txq[0].f[0] == 0xc0 && le16(txq[0].f + 24) == 6);
+
+	ntx = 0;
+	send_assoc_ex(STA_A, "wrong", RATES_OK, sizeof(RATES_OK), 0);
+	CHECK(ntx == 1 && txq[0].f[0] == 0x10 && le16(txq[0].f + 26) == 1);
+	ntx = 0;
+	send_assoc_ex(STA_A, "testnet", RATES_BAD, sizeof(RATES_BAD), 0);
+	CHECK(ntx == 1 && le16(txq[0].f + 26) == 18);
+
+	ntx = 0;
+	send_assoc(STA_A);
+	CHECK(ntx == 1 && txq[0].f[0] == 0x10);
+	CHECK(le16(txq[0].f + 26) == 0 && le16(txq[0].f + 28) == (0xc000u | 1u));
+	CHECK(ap.sta[0].state == INIC_AP_STA_ASSOC);
+
+	ntx = 0;
+	send_assoc_ex(STA_A, "testnet", RATES_OK, sizeof(RATES_OK), 1);
+	CHECK(ntx == 1 && txq[0].f[0] == 0x30 && le16(txq[0].f + 26) == 0);
+}
+
+static void test_data_rx(void)
+{
+	unsigned char payload[] = { 1, 2, 3, 4, 5 };
+
+	start_ap(6, 0);
+	/* not associated: deauth reason 7 */
+	send_data(STA_A, STA_B, 0, 0x01, payload, 5, 0x0800);
+	CHECK(host_count == 0 && ntx == 1 && txq[0].f[0] == 0xc0 && le16(txq[0].f + 24) == 7);
+
+	join(STA_A);
+	send_data(STA_A, STA_B, 0, 0x01, payload, 5, 0x0800);
+	CHECK(host_count == 1 && host_len == 19);
+	CHECK(memcmp(host_eth, STA_B, 6) == 0 && memcmp(host_eth + 6, STA_A, 6) == 0);
+	CHECK(host_eth[12] == 0x08 && host_eth[13] == 0x00);
+	CHECK(memcmp(host_eth + 14, payload, 5) == 0);
+
+	/* QoS data */
+	host_count = 0;
+	send_data(STA_A, STA_B, 8, 0x01, payload, 5, 0x86dd);
+	CHECK(host_count == 1 && host_len == 19 && host_eth[12] == 0x86);
+	/* null data: nothing to deliver */
+	host_count = 0;
+	send_data(STA_A, STA_B, 4, 0x01, payload, 0, 0);
+	CHECK(host_count == 0);
+	/* protected frame: dropped */
+	send_data(STA_A, STA_B, 0, 0x41, payload, 5, 0x0800);
+	CHECK(host_count == 0 && ap.dropped >= 1);
+	/* FromDS frame arriving at an AP: dropped */
+	send_data(STA_A, STA_B, 0, 0x02, payload, 5, 0x0800);
+	CHECK(host_count == 0);
+	/* wrong LLC */
+	{
+		unsigned char f[64] = { 0x08, 0x01 };
+
+		memcpy(f + 4, AP_MAC, 6);
+		memcpy(f + 10, STA_A, 6);
+		memcpy(f + 16, STA_B, 6);
+		memset(f + 24, 0x55, 20);
+		inic_ap_rx(&ap, f, 44);
+		CHECK(host_count == 0);
+	}
+}
+
+static void test_tx_eth(void)
+{
+	unsigned char eth[64];
+
+	start_ap(6, 0);
+	join(STA_A);
+
+	memcpy(eth, STA_A, 6);
+	memcpy(eth + 6, STA_B, 6);
+	eth[12] = 0x08;
+	eth[13] = 0x00;
+	memset(eth + 14, 0x77, 20);
+
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == 0 && ntx == 1);
+	CHECK(txq[0].len == 24 + 8 + 20);
+	CHECK(txq[0].f[0] == 0x08 && txq[0].f[1] == 0x02);
+	CHECK(memcmp(txq[0].f + 4, STA_A, 6) == 0);
+	CHECK(memcmp(txq[0].f + 10, AP_MAC, 6) == 0);
+	CHECK(memcmp(txq[0].f + 16, STA_B, 6) == 0);
+	CHECK(txq[0].f[24] == 0xaa && txq[0].f[26] == 0x03 && txq[0].f[30] == 0x08);
+	CHECK(txq[0].f[32] == 0x77);
+	CHECK(txq[0].flags == INIC_WIFI_TXF_ACK);
+	CHECK(txq[0].rate == INIC_AP_TX_RATE_OFDM_12M);
+	CHECK(ap.sta[0].tx_frames == 1);
+
+	/* unknown unicast destination */
+	memcpy(eth, STA_B, 6);
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == -3);
+	/* broadcast: lowest rate, no ACK */
+	ntx = 0;
+	memcpy(eth, BCAST, 6);
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == 0);
+	CHECK(txq[0].flags == 0 && txq[0].rate == INIC_AP_TX_RATE_CCK_1M);
+	/* malformed */
+	CHECK(inic_ap_tx_eth(&ap, eth, 10) == -2);
+	eth[12] = 0x00;
+	eth[13] = 0x40; /* 802.3 length field */
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == -2);
+	eth[12] = 0x08;
+	eth[13] = 0x00;
+	CHECK(inic_ap_tx_eth(&ap, eth, INIC_AP_DATA_MAX + 1) == -2);
+	/* hardware failure */
+	fake_tx_rc = -3;
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == -4 && ap.dropped >= 1);
+	fake_tx_rc = 0;
+	/* AP stopped */
+	inic_ap_stop(&ap);
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == -1);
+}
+
+static void test_legacy_client_rate(void)
+{
+	static const unsigned char b_only[] = { 0x82, 0x84, 0x8b, 0x96 };
+	unsigned char eth[40] = { 0 };
+
+	start_ap(6, 0);
+	send_auth(STA_A, 0, 1);
+	send_assoc_ex(STA_A, "testnet", b_only, sizeof(b_only), 0);
+	ntx = 0;
+	memcpy(eth, STA_A, 6);
+	eth[12] = 0x08;
+	CHECK(inic_ap_tx_eth(&ap, eth, 30) == 0);
+	CHECK(txq[0].rate == 3); /* CCK 11M for an 802.11b-only station */
+}
+
+static void test_relay(void)
+{
+	unsigned char pl[8] = { 9, 9, 9, 9, 9, 9, 9, 9 };
+
+	start_ap(6, 0);
+	join(STA_A);
+	join(STA_B);
+
+	/* A -> B: relayed on the air, not sent to the host */
+	send_data(STA_A, STA_B, 0, 0x01, pl, 8, 0x0800);
+	CHECK(host_count == 0 && ntx == 1);
+	CHECK(memcmp(txq[0].f + 4, STA_B, 6) == 0 && memcmp(txq[0].f + 16, STA_A, 6) == 0);
+
+	/* A -> broadcast: host and the air */
+	ntx = 0;
+	send_data(STA_A, BCAST, 0, 0x01, pl, 8, 0x0806);
+	CHECK(host_count == 1 && ntx == 1 && memcmp(txq[0].f + 4, BCAST, 6) == 0);
+}
+
+static void test_disconnect_and_table(void)
+{
+	unsigned char f[64], st[1024];
+	unsigned int n, i;
+	unsigned char mac[6] = { 0x02, 0xcc, 0xcc, 0xcc, 0xcc, 0 };
+
+	start_ap(6, 0);
+	join(STA_A);
+
+	n = mk_mgmt(f, 10, AP_MAC, STA_A, AP_MAC); /* disassoc */
+	f[n++] = 8;
+	f[n++] = 0;
+	inic_ap_rx(&ap, f, n);
+	CHECK(ap.sta[0].state == INIC_AP_STA_AUTH);
+
+	n = mk_mgmt(f, 12, AP_MAC, STA_A, AP_MAC); /* deauth */
+	f[n++] = 3;
+	f[n++] = 0;
+	inic_ap_rx(&ap, f, n);
+	CHECK(ap.sta[0].state == 0);
+
+	/* 16 associated stations fill the table, the 17th is refused */
+	start_ap(6, 0);
+	for (i = 0; i < INIC_AP_MAX_STA; i++) {
+		mac[5] = (unsigned char)(i + 1);
+		join(mac);
+	}
+	CHECK(inic_ap_status(&ap, st, sizeof(st)) == 40 + 16 * 20);
+	mac[5] = 0xee;
+	send_auth(mac, 0, 1);
+	CHECK(ntx == 1 && le16(txq[0].f + 28) == 17);
+
+	/* authenticated-only entries are evicted, least recently used first */
+	start_ap(6, 0);
+	for (i = 0; i < INIC_AP_MAX_STA; i++) {
+		mac[5] = (unsigned char)(i + 1);
+		send_auth(mac, 0, 1);
+	}
+	ntx = 0;
+	mac[5] = 0xee;
+	send_auth(mac, 0, 1);
+	CHECK(ntx == 1 && le16(txq[0].f + 28) == 0);
+	mac[5] = 1; /* the oldest one was evicted */
+	CHECK(inic_ap_status(&ap, st, sizeof(st)) == 40 + 16 * 20);
+	for (i = 0; i < INIC_AP_MAX_STA; i++)
+		CHECK(memcmp(ap.sta[i].mac, mac, 6) != 0 || !ap.sta[i].state);
+}
+
+static unsigned int rd32(const unsigned char *p)
+{
+	return le16(p) | (le16(p + 2) << 16);
+}
+
+/* The AP_STATUS wire layout is what inicctl decodes: pin the offsets. */
+static void test_status_layout(void)
+{
+	unsigned char st[512], pl[4] = { 1, 2, 3, 4 };
+	const unsigned char *s0;
+	unsigned int n;
+
+	start_ap(11, 0);
+	join(STA_A);
+	join(STA_B);
+	send_data(STA_A, BCAST, 0, 0x01, pl, 4, 0x0800);
+	n = inic_ap_status(&ap, st, sizeof(st));
+	CHECK(n == 40 + 2 * 20);
+	CHECK(rd32(st + 0) == 1 && rd32(st + 4) == 11);
+	CHECK(memcmp(st + 8, AP_MAC, 6) == 0 && st[14] == 0 && st[15] == 0);
+	CHECK(rd32(st + 16) == 100 && rd32(st + 20) == 2);
+	CHECK(rd32(st + 24) == 4 && rd32(st + 28) == 1 && rd32(st + 32) == 1);
+	CHECK(rd32(st + 36) == 0);
+	s0 = st + 40;
+	CHECK(memcmp(s0, STA_A, 6) == 0 && le16(s0 + 6) == 1);
+	CHECK(rd32(s0 + 8) == INIC_AP_STA_ASSOC && rd32(s0 + 12) == 1);
+	CHECK(le16(s0 + 20 + 6) == 2);
+	CHECK(inic_ap_status(&ap, st, 59) == 0); /* too small for 2 stations */
+}
+
+static void test_stop(void)
+{
+	start_ap(6, 0);
+	join(STA_A);
+	inic_ap_stop(&ap);
+	CHECK(!ap.running && !beacon_on);
+	CHECK(ntx == 1 && txq[0].f[0] == 0xc0 && memcmp(txq[0].f + 4, BCAST, 6) == 0);
+	ntx = 0;
+	send_auth(STA_B, 0, 1); /* ignored while stopped */
+	CHECK(ntx == 0);
+	CHECK(inic_ap_status(&ap, (inic_u8[128]){ 0 }, 128) == 40);
+}
+
+/* Random and truncated frames must never crash or overrun a buffer. */
+static void test_fuzz(void)
+{
+	unsigned char f[300];
+	unsigned int seed = 12345, i, j, len;
+
+	start_ap(6, 0);
+	join(STA_A);
+	for (i = 0; i < 60000; i++) {
+		len = 1 + (seed >> 8) % 280;
+		for (j = 0; j < len; j++) {
+			seed = seed * 1103515245u + 12345u;
+			f[j] = (unsigned char)(seed >> 16);
+		}
+		/* bias frame control and addresses so the deep paths run */
+		if (i & 1) {
+			f[0] &= 0xfc;
+			if (len > 21) {
+				memcpy(f + 4, AP_MAC, 6);
+				memcpy(f + 16, AP_MAC, 6);
+			}
+			if (len > 15 && (i & 2))
+				memcpy(f + 10, STA_A, 6);
+		}
+		ntx = 0;
+		inic_ap_rx(&ap, f, len);
+	}
+}
+
+int main(void)
+{
+	test_beacon_24();
+	test_beacon_5ghz_hidden();
+	test_start_validation();
+	test_probe();
+	test_auth_assoc();
+	test_data_rx();
+	test_tx_eth();
+	test_legacy_client_rate();
+	test_relay();
+	test_disconnect_and_table();
+	test_status_layout();
+	test_stop();
+	test_fuzz();
+	printf("test_ap: ok\n");
+	return 0;
+}

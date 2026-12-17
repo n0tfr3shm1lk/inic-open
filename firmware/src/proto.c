@@ -307,10 +307,132 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 			rsp.rfcsr9 = info.rfcsr9;
 			rsp.rfcsr1 = info.rfcsr1;
 			rsp.bbp66 = info.bbp66;
+			rsp.rfcsr3 = info.rfcsr3;
+			rsp.rfcsr6 = info.rfcsr6;
+			rsp.rfcsr17 = info.rfcsr17;
+			rsp.rfcsr33 = info.rfcsr33;
+			rsp.rfcsr36 = info.rfcsr36;
+			rsp.rfcsr57 = info.rfcsr57;
+			rsp.bbp3 = info.bbp3;
+			rsp.bbp4 = info.bbp4;
+			rsp.bbp49 = info.bbp49;
+			rsp.bbp70 = info.bbp70;
+			rsp.bbp105 = info.bbp105;
+			rsp.tx_band_cfg = info.tx_band_cfg;
+			rsp.tx_pin_cfg = info.tx_pin_cfg;
+			rsp.mac_sys_ctrl = info.mac_sys_ctrl;
 		}
 		return inic_proto_send(p, type,
 				       INIC_F_RSP | (status ? INIC_F_ERR : 0),
 				       seq, (const inic_u8 *)&rsp, sizeof(rsp));
+	}
+	case INIC_MSG_WIFI_TX: {
+		struct inic_wifi_tx_req req;
+		struct inic_wifi_tx_rsp rsp;
+		inic_s32 status;
+		inic_u32 rate, flags;
+
+		if (plen < sizeof(struct inic_wifi_tx_req) + 10 ||
+		    !p->wifi_tx)
+			goto err;
+		rate = inic_get_le32(pay + 0);
+		flags = inic_get_le32(pay + 4);
+		req.rate = rate;
+		req.flags = flags;
+		inic_memset(&rsp, 0, sizeof(rsp));
+		status = p->wifi_tx(&req, pay + 8, plen - 8, &rsp);
+		if (!status) {
+			status = rsp.status;
+			rsp.status = status;
+		} else {
+			rsp.status = status;
+		}
+		return inic_proto_send(p, type,
+				       INIC_F_RSP | (status ? INIC_F_ERR : 0),
+				       seq, (const inic_u8 *)&rsp, sizeof(rsp));
+	}
+	case INIC_MSG_WIFI_RX: {
+		struct inic_wifi_rx_rsp rsp;
+		inic_s32 status;
+		inic_u32 flen;
+
+		if (!p->wifi_rx)
+			goto err;
+		status = p->wifi_rx(&rsp, payload + sizeof(rsp),
+				    INIC_MAX_PAYLOAD - sizeof(rsp));
+		if (status) {
+			inic_memset(&rsp, 0, sizeof(rsp));
+			rsp.status = status;
+			return inic_proto_send(p, type, INIC_F_RSP | INIC_F_ERR,
+					       seq, (const inic_u8 *)&rsp,
+					       sizeof(rsp));
+		}
+		inic_memcpy(payload, &rsp, sizeof(rsp));
+		flen = 0;
+		if (!rsp.status)
+			flen = rsp.len;
+		if (flen > INIC_MAX_PAYLOAD - sizeof(rsp))
+			flen = INIC_MAX_PAYLOAD - sizeof(rsp);
+		return inic_proto_send(p, type,
+				       INIC_F_RSP | (rsp.status ? INIC_F_ERR : 0),
+				       seq, payload, sizeof(rsp) + flen);
+	}
+	case INIC_MSG_AP_START: {
+		struct inic_ap_start_rsp rsp;
+		inic_u8 bssid[6];
+		inic_u32 channel, bint, aflags, slen, bint_out = 0;
+		inic_s32 status;
+
+		if (plen < sizeof(struct inic_ap_start_req) || !p->ap_start)
+			goto err;
+		channel = inic_get_le32(pay + 0);
+		bint = inic_get_le32(pay + 4);
+		aflags = inic_get_le32(pay + 8);
+		slen = inic_get_le32(pay + 12);
+		inic_memset(bssid, 0, sizeof(bssid));
+		if (slen == 0 || slen > INIC_AP_MAX_SSID)
+			status = -2;
+		else
+			status = p->ap_start(channel, bint, aflags, pay + 16,
+					     slen, bssid, &bint_out);
+		inic_memset(&rsp, 0, sizeof(rsp));
+		rsp.status = status;
+		rsp.channel = channel;
+		if (!status) {
+			inic_memcpy(rsp.bssid, bssid, 6);
+			rsp.beacon_int = bint_out;
+		}
+		inic_memcpy(payload, &rsp, sizeof(rsp));
+		return inic_proto_send(p, type,
+				       INIC_F_RSP | (status ? INIC_F_ERR : 0),
+				       seq, payload, sizeof(rsp));
+	}
+	case INIC_MSG_AP_STOP:
+		if (!p->ap_stop || p->ap_stop() != 0)
+			goto err;
+		return inic_proto_send(p, type, INIC_F_RSP, seq,
+				       (const void *)0, 0);
+	case INIC_MSG_AP_STATUS: {
+		inic_u32 n;
+
+		if (!p->ap_status)
+			goto err;
+		n = p->ap_status(payload, INIC_MAX_PAYLOAD);
+		if (!n)
+			goto err;
+		return inic_proto_send(p, type, INIC_F_RSP, seq, payload, n);
+	}
+	case INIC_MSG_AP_DATA: {
+		inic_u8 rsp[4];
+		inic_s32 status;
+
+		if (!p->ap_tx_eth)
+			goto err;
+		status = p->ap_tx_eth(pay, plen);
+		inic_put_le32(rsp, (inic_u32)status);
+		return inic_proto_send(p, type,
+				       INIC_F_RSP | (status ? INIC_F_ERR : 0),
+				       seq, rsp, sizeof(rsp));
 	}
 	case INIC_MSG_WIFI_INFO: {
 		struct inic_wifi_info info;
