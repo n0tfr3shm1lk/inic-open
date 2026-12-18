@@ -264,9 +264,16 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 				       (const void *)0, 0);
 	}
 	case INIC_MSG_EEPROM:
-		if (plen != INIC_WIFI_EEPROM_SIZE || !p->eeprom_set ||
-		    p->eeprom_set(pay, plen) != 0)
+		if (plen == INIC_WIFI_EEPROM_SIZE && p->eeprom_set) {
+			if (p->eeprom_set(pay, plen) != 0)
+				goto err;
+		} else if (plen == INIC_WIFI_EEPROM_SIZE + 4u &&
+			   inic_get_le32(pay) == 1u && p->eeprom2_set) {
+			if (p->eeprom2_set(pay + 4, INIC_WIFI_EEPROM_SIZE) != 0)
+				goto err;
+		} else {
 			goto err;
+		}
 		return inic_proto_send(p, type, INIC_F_RSP, seq,
 				       (const void *)0, 0);
 	case INIC_MSG_WIFI_INIT: {
@@ -274,34 +281,75 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 		const inic_u8 *raw = (const inic_u8 *)&info;
 		inic_s32 status;
 		inic_u32 i;
+		int radio = (plen >= 4u) ? (int)inic_get_le32(pay) : 0;
 
-		if (!p->wifi_init || !p->wifi_info)
-			goto err;
-		status = p->wifi_init();
-		p->wifi_info(&info);
+		if (radio == 1) {
+			if (!p->wifi2_init || !p->wifi2_info)
+				goto err;
+			status = p->wifi2_init();
+			p->wifi2_info(&info);
+		} else {
+			if (!p->wifi_init || !p->wifi_info)
+				goto err;
+			status = p->wifi_init();
+			p->wifi_info(&info);
+		}
 		for (i = 0; i < sizeof(info); i++)
 			payload[i] = raw[i];
 		return inic_proto_send(p, type,
 				       INIC_F_RSP | (status ? INIC_F_ERR : 0),
 				       seq, payload, sizeof(info));
 	}
+	case INIC_MSG_WIFI_INFO: {
+		struct inic_wifi_info info;
+		const inic_u8 *raw = (const inic_u8 *)&info;
+		inic_u32 i;
+		int radio = (plen >= 4u) ? (int)inic_get_le32(pay) : 0;
+
+		if (radio == 1) {
+			if (!p->wifi2_info)
+				goto err;
+			p->wifi2_info(&info);
+		} else {
+			if (!p->wifi_info)
+				goto err;
+			p->wifi_info(&info);
+		}
+		for (i = 0; i < sizeof(info); i++)
+			payload[i] = raw[i];
+		return inic_proto_send(p, type, INIC_F_RSP, seq, payload,
+				       sizeof(info));
+	}
 	case INIC_MSG_WIFI_CHANNEL: {
 		struct inic_wifi_channel_rsp rsp;
 		inic_u32 channel;
 		inic_s32 status;
+		int radio;
 
-		if (plen < sizeof(struct inic_wifi_channel_req) ||
-		    !p->wifi_set_channel)
+		if (plen < sizeof(struct inic_wifi_channel_req))
 			goto err;
 		channel = inic_get_le32(pay);
-		status = p->wifi_set_channel((int)channel);
+		radio = (plen >= 8u) ? (int)inic_get_le32(pay + 4) : 0;
+		if (radio == 1) {
+			if (!p->wifi2_set_channel)
+				goto err;
+			status = p->wifi2_set_channel((int)channel);
+		} else {
+			if (!p->wifi_set_channel)
+				goto err;
+			status = p->wifi_set_channel((int)channel);
+		}
 		inic_memset(&rsp, 0, sizeof(rsp));
 		rsp.status = status;
 		rsp.channel = channel;
-		if (!status && p->wifi_info) {
+		if (!status && ((radio == 1 && p->wifi2_info) ||
+				(radio == 0 && p->wifi_info))) {
 			struct inic_wifi_info info;
 
-			p->wifi_info(&info);
+			if (radio == 1)
+				p->wifi2_info(&info);
+			else
+				p->wifi_info(&info);
 			rsp.channel = info.channel;
 			rsp.rfcsr8 = info.rfcsr8;
 			rsp.rfcsr9 = info.rfcsr9;
@@ -325,6 +373,13 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 		return inic_proto_send(p, type,
 				       INIC_F_RSP | (status ? INIC_F_ERR : 0),
 				       seq, (const inic_u8 *)&rsp, sizeof(rsp));
+	}
+	case INIC_MSG_FW53: {
+		if (plen < 4u || !p->fw53_set ||
+		    p->fw53_set(inic_get_le32(pay), pay + 4, plen - 4) != 0)
+			goto err;
+		return inic_proto_send(p, type, INIC_F_RSP, seq,
+				       (const void *)0, 0);
 	}
 	case INIC_MSG_WIFI_TX: {
 		struct inic_wifi_tx_req req;
@@ -433,21 +488,6 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 		return inic_proto_send(p, type,
 				       INIC_F_RSP | (status ? INIC_F_ERR : 0),
 				       seq, rsp, sizeof(rsp));
-	}
-	case INIC_MSG_WIFI_INFO: {
-		struct inic_wifi_info info;
-		inic_u32 i;
-		const inic_u8 *raw = (const inic_u8 *)&info;
-
-		if (!p->wifi_info)
-			return inic_proto_send(p, type,
-					       INIC_F_RSP | INIC_F_ERR,
-					       seq, (const void *)0, 0);
-		p->wifi_info(&info);
-		for (i = 0; i < sizeof(info); i++)
-			payload[i] = raw[i];
-		return inic_proto_send(p, type, INIC_F_RSP, seq, payload,
-				       sizeof(info));
 	}
 	default:
 		return inic_proto_send(p, type, INIC_F_RSP | INIC_F_ERR,

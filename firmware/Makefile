@@ -20,9 +20,9 @@ ASFLAGS := $(CFLAGS)
 LDFLAGS := -nostdlib -EL -T arch/mips/linker.ld \
            -Wl,--defsym=LOAD_ADDR=$(LOAD_ADDR) -Wl,-Map,$(BUILD_DIR)/firmware.map
 
-SRCS := src/main.c src/proto.c src/image.c src/lzss.c src/util.c src/wifi.c src/ap.c
+SRCS := src/main.c src/proto.c src/image.c src/lzss.c src/util.c src/wifi.c src/wifi53.c src/ap.c
 OBJS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SRCS)) $(BUILD_DIR)/start.o \
-        $(BUILD_DIR)/eth.o $(BUILD_DIR)/mem.o
+        $(BUILD_DIR)/eth.o $(BUILD_DIR)/mem.o $(BUILD_DIR)/pci.o
 
 RAW_BIN ?= $(BUILD_DIR)/firmware.raw.bin
 BOOTROM_BIN ?= $(BUILD_DIR)/firmware.bootrom.bin
@@ -45,6 +45,9 @@ $(BUILD_DIR)/eth.o: arch/mips/eth.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/mem.o: arch/mips/mem.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/pci.o: arch/mips/pci.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(TARGET): $(OBJS) arch/mips/linker.ld

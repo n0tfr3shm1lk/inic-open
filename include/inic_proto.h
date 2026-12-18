@@ -42,6 +42,7 @@ enum inic_msg_type {
 	INIC_MSG_AP_STOP    = 18,
 	INIC_MSG_AP_STATUS  = 19,
 	INIC_MSG_AP_DATA    = 20,
+	INIC_MSG_FW53       = 21,
 };
 
 #define INIC_F_REQ   0x0001
@@ -129,6 +130,7 @@ struct inic_img_result {
  */
 #define INIC_WIFI_EEPROM_SIZE 512u
 #define INIC_WIFI_RF_RT3883   0x3853u
+#define INIC_WIFI_RF_RT5392   0x5392u
 
 struct inic_wifi_info {
 	inic_u32 chipset;

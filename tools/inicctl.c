@@ -28,6 +28,7 @@ static const char *msg_name(unsigned int type)
 	case INIC_MSG_WIFI_TX: return "WIFI_TX";
 	case INIC_MSG_WIFI_RX: return "WIFI_RX";
 	case INIC_MSG_EEPROM: return "EEPROM";
+	case INIC_MSG_FW53: return "FW53";
 	default: return "?";
 	}
 }
@@ -218,7 +219,7 @@ int main(int argc, char **argv)
 
 	if (argc < 2) {
 		fprintf(stderr,
-			"usage: %s ping [text] | hello | wifi | wifi-init | channel <n> | tx <hex> [rate] [flags] | rx [tries] | ap-start <ch> <ssid> [hidden] [tu] | ap-stop | ap-status | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
+			"usage: %s ping [text] | hello | wifi [radio] | wifi-init [radio] | channel <n> [radio] | eeprom2 <file> | tx <hex> [rate] [flags] | rx [tries] | ap-start <ch> <ssid> [hidden] [tu] | ap-stop | ap-status | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
 			argv[0]);
 		return 2;
 	}
@@ -313,11 +314,99 @@ int main(int argc, char **argv)
 		return rc;
 	}
 
-	if (strcmp(cmd, "wifi") == 0) {
+	if (strcmp(cmd, "fw2") == 0) {
+		FILE *f;
+		unsigned char *data;
+		size_t size = 8192, off = 0;
+		int rc = 0;
+
+		if (argc < 3) {
+			fprintf(stderr, "usage: %s fw2 <file>\n", argv[0]);
+			close(fd);
+			return 2;
+		}
+		f = fopen(argv[2], "rb");
+		if (!f) {
+			perror(argv[2]);
+			close(fd);
+			return 1;
+		}
+		data = malloc(size);
+		if (!data || fread(data, 1, size, f) != size) {
+			fprintf(stderr, "%s must be %zu bytes\n", argv[2], size);
+			fclose(f);
+			free(data);
+			close(fd);
+			return 1;
+		}
+		fclose(f);
+		while (off < size) {
+			size_t clen = size - off;
+			if (clen > INIC_MAX_PAYLOAD - 4)
+				clen = INIC_MAX_PAYLOAD - 4;
+			buf[0] = INIC_MSG_FW53;
+			inic_put_le32(buf + 1, (unsigned int)off);
+			memcpy(buf + 5, data + off, clen);
+			if (write(fd, buf, 5 + clen) != (ssize_t)(5 + clen)) {
+				perror("write");
+				rc = 1;
+				break;
+			}
+			rc = read_frame(fd, 2000);
+			if (rc)
+				break;
+			off += clen;
+		}
+		free(data);
+		close(fd);
+		return rc;
+	}
+
+	if (strcmp(cmd, "eeprom2") == 0) {
+		FILE *f;
+		unsigned char data[INIC_WIFI_EEPROM_SIZE];
 		int rc;
 
+		if (argc < 3) {
+			fprintf(stderr, "usage: %s eeprom2 <file>\n", argv[0]);
+			close(fd);
+			return 2;
+		}
+		f = fopen(argv[2], "rb");
+		if (!f) {
+			perror(argv[2]);
+			close(fd);
+			return 1;
+		}
+		if (fread(data, 1, sizeof(data), f) != sizeof(data)) {
+			fprintf(stderr, "%s must be %u bytes\n", argv[2],
+				INIC_WIFI_EEPROM_SIZE);
+			fclose(f);
+			close(fd);
+			return 1;
+		}
+		fclose(f);
+		buf[0] = INIC_MSG_EEPROM;
+		inic_put_le32(buf + 1, 1u);
+		memcpy(buf + 5, data, sizeof(data));
+		if (write(fd, buf, 5 + sizeof(data)) !=
+		    (ssize_t)(5 + sizeof(data))) {
+			perror("write");
+			close(fd);
+			return 1;
+		}
+		rc = read_frame(fd, 2000);
+		close(fd);
+		return rc;
+	}
+
+	if (strcmp(cmd, "wifi") == 0) {
+		int rc;
+		unsigned int radio = argc >= 3 ? strtoul(argv[2], NULL, 0) : 0;
+
 		buf[0] = INIC_MSG_WIFI_INFO;
-		if (write(fd, buf, 1) != 1) {
+		inic_put_le32(buf + 1, radio);
+		if (write(fd, buf, 5) != 5) {
 			perror("write");
 			close(fd);
 			return 1;
@@ -329,31 +418,36 @@ int main(int argc, char **argv)
 
 	if (strcmp(cmd, "wifi-init") == 0) {
 		int rc;
+		unsigned int radio = argc >= 3 ? strtoul(argv[2], NULL, 0) : 0;
 
 		buf[0] = INIC_MSG_WIFI_INIT;
-		if (write(fd, buf, 1) != 1) {
+		inic_put_le32(buf + 1, radio);
+		if (write(fd, buf, 5) != 5) {
 			perror("write");
 			close(fd);
 			return 1;
 		}
-		rc = read_frame(fd, 5000);
+		rc = read_frame(fd, 30000);
 		close(fd);
 		return rc;
 	}
 
 	if (strcmp(cmd, "channel") == 0) {
 		unsigned long ch;
+		unsigned int radio;
 		int rc;
 
 		if (argc < 3) {
-			fprintf(stderr, "usage: %s channel <n>\n", argv[0]);
+			fprintf(stderr, "usage: %s channel <n> [radio]\n", argv[0]);
 			close(fd);
 			return 2;
 		}
 		ch = strtoul(argv[2], NULL, 0);
+		radio = argc >= 4 ? strtoul(argv[3], NULL, 0) : 0;
 		buf[0] = INIC_MSG_WIFI_CHANNEL;
 		inic_put_le32(buf + 1, (unsigned int)ch);
-		if (write(fd, buf, 5) != 5) {
+		inic_put_le32(buf + 5, radio);
+		if (write(fd, buf, 9) != 9) {
 			perror("write");
 			close(fd);
 			return 1;

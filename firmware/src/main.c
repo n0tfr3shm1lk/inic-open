@@ -10,6 +10,7 @@
 #endif
 
 int inic_arch_mem_read(inic_u32 addr, void *dst, inic_u32 len);
+extern int inic_pci_init(void);
 int inic_arch_mem_write(inic_u32 addr, const void *src, inic_u32 len);
 
 /*
@@ -123,6 +124,7 @@ int main(void)
 	static struct inic_proto proto;
 
 	inic_arch_init();
+	inic_pci_init();
 	inic_proto_init(&proto, INIC_FW_NAME, inic_arch_send, (void *)0);
 	proto.wifi_info = inic_wifi_get_info;
 	proto.wifi_init = inic_wifi_init;
@@ -132,6 +134,11 @@ int main(void)
 	proto.mem_read = inic_arch_mem_read;
 	proto.mem_write = inic_arch_mem_write;
 	proto.eeprom_set = inic_wifi_set_eeprom;
+	proto.wifi2_info = inic_wifi53_get_info;
+	proto.wifi2_init = inic_wifi53_init;
+	proto.wifi2_set_channel = inic_wifi53_set_channel;
+	proto.eeprom2_set = inic_wifi53_set_eeprom;
+	proto.fw53_set = inic_wifi53_set_fw;
 	{
 		static const struct inic_ap_ops ops = {
 			.set_channel = inic_wifi_set_channel,

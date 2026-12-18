@@ -24,6 +24,12 @@ struct inic_proto {
 	int (*mem_read)(inic_u32 addr, void *dst, inic_u32 len);
 	int (*mem_write)(inic_u32 addr, const void *src, inic_u32 len);
 	int (*eeprom_set)(const inic_u8 *data, inic_u32 len);
+	/* Second radio (RT5392L on PCIe) hooks. */
+	void (*wifi2_info)(struct inic_wifi_info *info);
+	int (*wifi2_init)(void);
+	int (*wifi2_set_channel)(int channel);
+	int (*eeprom2_set)(const inic_u8 *data, inic_u32 len);
+	int (*fw53_set)(inic_u32 offset, const inic_u8 *data, inic_u32 len);
 	char name[16];
 	inic_u32 features;
 	inic_u32 jump_entry;

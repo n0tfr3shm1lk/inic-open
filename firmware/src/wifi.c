@@ -918,7 +918,7 @@ static void wifi_band_select(int channel)
 	*gpio_mode = 0;
 
 	value = *clkcfg0;
-	value &= ~0x101u;
+	value &= ~0x100u;
 	*clkcfg0 = value;
 
 	*gpio1_dir |= 1u;
@@ -1236,9 +1236,10 @@ static void wifi_dma_init(void)
 	inic_wifi_reg_write(REG_RX_CRX_IDX, WIFI_RX_RING - 1);
 	inic_wifi_reg_write(REG_RX_DRX_IDX, 0);
 
+	/* The vendor firmware writes 0x65: burst size 2, not 3 (USB default). */
 	inic_wifi_reg_write(REG_WPDMA_GLO_CFG,
 		WPDMA_GLO_CFG_TX_WRITEBACK |
-		(WPDMA_GLO_CFG_BURST_SIZE & (3u << 4)) |
+		(WPDMA_GLO_CFG_BURST_SIZE & (2u << 4)) |
 		WPDMA_GLO_CFG_ENABLE_TX_DMA |
 		WPDMA_GLO_CFG_ENABLE_RX_DMA);
 	__asm__ __volatile__("sync" ::: "memory");
@@ -1461,7 +1462,9 @@ int inic_wifi_beacon_set(const inic_u8 *frame, inic_u32 len,
 	word0 = (1u << 3) | (3u << 8);
 	if (band5)
 		word0 |= 1u << 30; /* OFDM 6 Mbit/s */
-	word1 = (1u << 1) | (0xffu << 8) | ((len & 0x0fffu) << 16);
+	/* PACKETID_QUEUE=QID_BCN(15)&3, PACKETID_ENTRY=1, NSEQ, WCID=0xff. */
+	word1 = (7u << 28) | (1u << 1) | (0xffu << 8) |
+		((len & 0x0fffu) << 16);
 
 	inic_memset(blk, 0, sizeof(blk));
 	inic_put_le32(blk + 0, word0);
@@ -1470,6 +1473,19 @@ int inic_wifi_beacon_set(const inic_u8 *frame, inic_u32 len,
 	total = (WIFI_TXWI_SIZE + len + 3u) & ~3u;
 	for (i = 0; i < total; i += 4)
 		inic_wifi_reg_write(base + i, inic_get_le32(blk + i));
+
+	/* AP beacon queue parameters and beacon offset (BEACON_BASE0 0x7800). */
+	reg = inic_wifi_reg_read(RT_R_TBTT_SYNC_CFG);
+	SETF(reg, TBTT_SYNC_CFG_BCN_CWMIN, 0);
+	SETF(reg, TBTT_SYNC_CFG_BCN_AIFSN, 1);
+	SETF(reg, TBTT_SYNC_CFG_BCN_EXP_WIN, 32);
+	SETF(reg, TBTT_SYNC_CFG_TBTT_ADJUST, 0);
+	inic_wifi_reg_write(RT_R_TBTT_SYNC_CFG, reg);
+	inic_wifi_reg_write(RT_R_BCN_OFFSET0, 0x000000e0u);
+	inic_wifi_reg_write(RT_R_BCN_OFFSET1, 0x00000000u);
+	reg = inic_wifi_reg_read(REG_MAC_BSSID_DW1);
+	reg = (reg & ~0xff000000u) | (0u << 24); /* BSS_BCN_NUM=0 */
+	inic_wifi_reg_write(REG_MAC_BSSID_DW1, reg);
 
 	reg = inic_wifi_reg_read(RT_R_BCN_TIME_CFG);
 	SETF(reg, BCN_TIME_CFG_BEACON_INTERVAL, interval_tu * 16u);
