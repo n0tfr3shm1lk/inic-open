@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "inic_proto.h"
@@ -34,43 +35,64 @@ static const char *msg_name(unsigned int type)
 }
 
 static int last_rx_empty;
+static unsigned int want_type;
+
+static long long now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 static int read_frame(int fd, int timeout_ms)
 {
 	unsigned char frame[2048];
 	struct pollfd pfd = { .fd = fd, .events = POLLIN };
 	int n;
-
-	n = poll(&pfd, 1, timeout_ms);
-	if (n <= 0) {
-		if (n == 0)
-			fprintf(stderr, "timeout\n");
-		else
-			perror("poll");
-		return 1;
-	}
-	n = (int)read(fd, frame, sizeof(frame));
-	if (n < 0) {
-		perror("read");
-		return 1;
-	}
-	if (n < (int)sizeof(struct inic_frame_hdr)) {
-		fprintf(stderr, "short frame (%d bytes)\n", n);
-		return 1;
-	}
-	unsigned int magic = inic_get_le32(frame + 0);
-	unsigned int type = frame[5];
-	unsigned int flags = inic_get_le16(frame + 6);
-	unsigned int seq = inic_get_le32(frame + 8);
-	unsigned int len = inic_get_le32(frame + 12);
-	unsigned int crc = inic_get_le32(frame + 16);
+	unsigned int magic, type, flags, seq, len, crc;
 	const unsigned char *pay = frame + sizeof(struct inic_frame_hdr);
+	long long deadline = now_ms() + timeout_ms;
 
-	if (magic != INIC_FRAME_MAGIC || frame[4] != INIC_PROTO_VERSION ||
-	    len != (unsigned int)n - sizeof(struct inic_frame_hdr) ||
-	    inic_crc32(pay, len) != crc) {
-		fprintf(stderr, "bad frame\n");
-		return 1;
+	for (;;) {
+		int left = (int)(deadline - now_ms());
+		if (left <= 0) {
+			fprintf(stderr, "timeout\n");
+			return 1;
+		}
+		n = poll(&pfd, 1, left);
+		if (n <= 0) {
+			if (n == 0)
+				fprintf(stderr, "timeout\n");
+			else
+				perror("poll");
+			return 1;
+		}
+		n = (int)read(fd, frame, sizeof(frame));
+		if (n < 0) {
+			perror("read");
+			return 1;
+		}
+		if (n < (int)sizeof(struct inic_frame_hdr)) {
+			fprintf(stderr, "short frame (%d bytes)\n", n);
+			return 1;
+		}
+		magic = inic_get_le32(frame + 0);
+		type = frame[5];
+		flags = inic_get_le16(frame + 6);
+		seq = inic_get_le32(frame + 8);
+		len = inic_get_le32(frame + 12);
+		crc = inic_get_le32(frame + 16);
+
+		if (magic != INIC_FRAME_MAGIC || frame[4] != INIC_PROTO_VERSION ||
+		    len != (unsigned int)n - sizeof(struct inic_frame_hdr) ||
+		    inic_crc32(pay, len) != crc) {
+			fprintf(stderr, "bad frame\n");
+			return 1;
+		}
+		if (want_type && type != want_type)
+			continue;
+		break;
 	}
 
 	if (type == INIC_MSG_WIFI_RX &&
@@ -219,7 +241,7 @@ int main(int argc, char **argv)
 
 	if (argc < 2) {
 		fprintf(stderr,
-			"usage: %s ping [text] | hello | wifi [radio] | wifi-init [radio] | channel <n> [radio] | eeprom2 <file> | tx <hex> [rate] [flags] | rx [tries] | ap-start <ch> <ssid> [hidden] [tu] | ap-stop | ap-status | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
+			"usage: %s ping [text] | hello | wifi [radio] | wifi-init [radio] | channel <n> [radio] | eeprom2 <file> | tx <hex> [rate] [flags] | rx [tries] | ap-start <ch> <ssid> [hidden] [tu] | ap-stop | ap-status | ap-data <hex_eth> | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
 			argv[0]);
 		return 2;
 	}
@@ -239,6 +261,7 @@ int main(int argc, char **argv)
 			close(fd);
 			return 1;
 		}
+		want_type = INIC_MSG_HELLO;
 		rc = read_frame(fd, 2000);
 		close(fd);
 		return rc;
@@ -268,6 +291,7 @@ int main(int argc, char **argv)
 			close(fd);
 			return 1;
 		}
+		want_type = INIC_MSG_MEM_READ;
 		rc = read_frame(fd, 2000);
 		close(fd);
 		return rc;
@@ -309,6 +333,7 @@ int main(int argc, char **argv)
 			close(fd);
 			return 1;
 		}
+		want_type = INIC_MSG_MEM_WRITE;
 		rc = read_frame(fd, 2000);
 		close(fd);
 		return rc;
@@ -342,19 +367,29 @@ int main(int argc, char **argv)
 		fclose(f);
 		while (off < size) {
 			size_t clen = size - off;
+			int tries;
+
 			if (clen > INIC_MAX_PAYLOAD - 4)
 				clen = INIC_MAX_PAYLOAD - 4;
 			buf[0] = INIC_MSG_FW53;
 			inic_put_le32(buf + 1, (unsigned int)off);
 			memcpy(buf + 5, data + off, clen);
-			if (write(fd, buf, 5 + clen) != (ssize_t)(5 + clen)) {
-				perror("write");
-				rc = 1;
-				break;
+			want_type = INIC_MSG_FW53;
+			rc = 1;
+			for (tries = 0; tries < 5 && rc; tries++) {
+				if (tries)
+					usleep(20000);
+				if (write(fd, buf, 5 + clen) !=
+				    (ssize_t)(5 + clen)) {
+					perror("write");
+					rc = 1;
+					break;
+				}
+				rc = read_frame(fd, 2000);
 			}
-			rc = read_frame(fd, 2000);
 			if (rc)
 				break;
+			usleep(2000);
 			off += clen;
 		}
 		free(data);
@@ -395,6 +430,7 @@ int main(int argc, char **argv)
 			close(fd);
 			return 1;
 		}
+		want_type = INIC_MSG_EEPROM;
 		rc = read_frame(fd, 2000);
 		close(fd);
 		return rc;
@@ -411,6 +447,7 @@ int main(int argc, char **argv)
 			close(fd);
 			return 1;
 		}
+		want_type = INIC_MSG_WIFI_INFO;
 		rc = read_frame(fd, 2000);
 		close(fd);
 		return rc;
@@ -427,6 +464,7 @@ int main(int argc, char **argv)
 			close(fd);
 			return 1;
 		}
+		want_type = INIC_MSG_WIFI_INIT;
 		rc = read_frame(fd, 30000);
 		close(fd);
 		return rc;
@@ -452,6 +490,7 @@ int main(int argc, char **argv)
 			close(fd);
 			return 1;
 		}
+		want_type = INIC_MSG_WIFI_CHANNEL;
 		rc = read_frame(fd, 5000);
 		close(fd);
 		return rc;
@@ -495,6 +534,46 @@ int main(int argc, char **argv)
 			close(fd);
 			return 1;
 		}
+		want_type = INIC_MSG_AP_START;
+		rc = read_frame(fd, 5000);
+		close(fd);
+		return rc;
+	}
+
+	if (strcmp(cmd, "ap-data") == 0) {
+		const char *hex;
+		size_t hlen, nbytes;
+		int rc;
+
+		if (argc < 3) {
+			fprintf(stderr, "usage: %s ap-data <hex_eth_frame>\n", argv[0]);
+			close(fd);
+			return 2;
+		}
+		hex = argv[2];
+		hlen = strlen(hex);
+		if ((hlen & 1) || hlen == 0 || hlen / 2 > INIC_MAX_PAYLOAD) {
+			fprintf(stderr, "bad hex frame\n");
+			close(fd);
+			return 2;
+		}
+		nbytes = hlen / 2;
+		for (size_t i = 0; i < nbytes; i++) {
+			unsigned int v;
+			if (sscanf(hex + 2 * i, "%2x", &v) != 1) {
+				fprintf(stderr, "bad hex frame\n");
+				close(fd);
+				return 2;
+			}
+			buf[1 + i] = (unsigned char)v;
+		}
+		buf[0] = INIC_MSG_AP_DATA;
+		if (write(fd, buf, 1 + nbytes) != (ssize_t)(1 + nbytes)) {
+			perror("write");
+			close(fd);
+			return 1;
+		}
+		want_type = INIC_MSG_AP_DATA;
 		rc = read_frame(fd, 5000);
 		close(fd);
 		return rc;
@@ -510,6 +589,7 @@ int main(int argc, char **argv)
 			close(fd);
 			return 1;
 		}
+		want_type = buf[0];
 		rc = read_frame(fd, 5000);
 		close(fd);
 		return rc;
@@ -558,6 +638,7 @@ int main(int argc, char **argv)
 			close(fd);
 			return 1;
 		}
+		want_type = INIC_MSG_WIFI_TX;
 		rc = read_frame(fd, 5000);
 		close(fd);
 		return rc;
@@ -577,6 +658,7 @@ int main(int argc, char **argv)
 				break;
 			}
 			last_rx_empty = 0;
+			want_type = INIC_MSG_WIFI_RX;
 			rc = read_frame(fd, 2000);
 			if (rc)
 				break;
@@ -606,6 +688,7 @@ int main(int argc, char **argv)
 			close(fd);
 			return 1;
 		}
+		want_type = INIC_MSG_PONG;
 		rc = read_frame(fd, 2000);
 		close(fd);
 		return rc;

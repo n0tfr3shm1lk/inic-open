@@ -45,6 +45,7 @@ void inic_arch_init(void)
 static struct inic_ap g_ap;
 static struct inic_proto *g_proto;
 static inic_u8 g_ap_rx_buf[2048];
+static int g_ap_radio;
 
 static int ap_glue_tx(const inic_u8 *frame, inic_u32 len, inic_u32 rate,
 		      inic_u32 flags)
@@ -56,8 +57,27 @@ static int ap_glue_tx(const inic_u8 *frame, inic_u32 len, inic_u32 rate,
 	req.rate = rate;
 	req.flags = flags;
 	inic_memset(&rsp, 0, sizeof(rsp));
-	rc = inic_wifi_tx(&req, frame, len, &rsp);
+	if (g_ap_radio == 1)
+		rc = inic_wifi53_tx(&req, frame, len, &rsp);
+	else
+		rc = inic_wifi_tx(&req, frame, len, &rsp);
 	return rc ? rc : rsp.status;
+}
+
+static int ap_glue2_set_channel(int channel)
+{
+	return inic_wifi53_set_channel(channel);
+}
+
+static int ap_glue2_beacon_set(const inic_u8 *frame, inic_u32 len,
+			       inic_u32 interval_tu, int band5)
+{
+	return inic_wifi53_beacon_set(frame, len, interval_tu, band5);
+}
+
+static void ap_glue2_beacon_stop(void)
+{
+	inic_wifi53_beacon_stop();
 }
 
 static void ap_glue_to_host(const inic_u8 *eth, inic_u32 len)
@@ -67,6 +87,22 @@ static void ap_glue_to_host(const inic_u8 *eth, inic_u32 len)
 				len);
 }
 
+static const struct inic_ap_ops ap_ops0 = {
+	.set_channel = inic_wifi_set_channel,
+	.tx = ap_glue_tx,
+	.beacon_set = inic_wifi_beacon_set,
+	.beacon_stop = inic_wifi_beacon_stop,
+	.to_host = ap_glue_to_host,
+};
+
+static const struct inic_ap_ops ap_ops1 = {
+	.set_channel = ap_glue2_set_channel,
+	.tx = ap_glue_tx,
+	.beacon_set = ap_glue2_beacon_set,
+	.beacon_stop = ap_glue2_beacon_stop,
+	.to_host = ap_glue_to_host,
+};
+
 static int ap_glue_start(inic_u32 channel, inic_u32 beacon_int,
 			 inic_u32 flags, const inic_u8 *ssid,
 			 inic_u32 ssid_len, inic_u8 bssid[6],
@@ -75,11 +111,20 @@ static int ap_glue_start(inic_u32 channel, inic_u32 beacon_int,
 	inic_u8 mac[6];
 	int rc;
 
-	/* The MAC comes from the EEPROM image supplied by the host. */
-	if (inic_wifi_get_mac(mac))
-		return -5;
-	if (!g_ap.running)
-		inic_memcpy(g_ap.mac, mac, 6);
+	inic_ap_stop(&g_ap);
+	if (channel <= 14) {
+		if (inic_wifi53_init())
+			return -5;
+		if (inic_wifi53_get_mac(mac))
+			return -5;
+		inic_ap_init(&g_ap, &ap_ops1, mac);
+		g_ap_radio = 1;
+	} else {
+		if (inic_wifi_get_mac(mac))
+			return -5;
+		inic_ap_init(&g_ap, &ap_ops0, mac);
+		g_ap_radio = 0;
+	}
 	rc = inic_ap_start(&g_ap, channel, beacon_int, flags, ssid, ssid_len,
 			   beacon_int_out);
 	if (!rc)
@@ -112,8 +157,11 @@ static void ap_poll(void)
 	if (!g_ap.running)
 		return;
 	for (budget = 0; budget < 8; budget++) {
-		if (inic_wifi_rx(&rsp, g_ap_rx_buf, sizeof(g_ap_rx_buf)) ||
-		    rsp.status)
+		int rc = (g_ap_radio == 1) ?
+			inic_wifi53_rx(&rsp, g_ap_rx_buf, sizeof(g_ap_rx_buf)) :
+			inic_wifi_rx(&rsp, g_ap_rx_buf, sizeof(g_ap_rx_buf));
+
+		if (rc || rsp.status)
 			break;
 		inic_ap_rx(&g_ap, g_ap_rx_buf, rsp.len);
 	}
@@ -140,16 +188,9 @@ int main(void)
 	proto.eeprom2_set = inic_wifi53_set_eeprom;
 	proto.fw53_set = inic_wifi53_set_fw;
 	{
-		static const struct inic_ap_ops ops = {
-			.set_channel = inic_wifi_set_channel,
-			.tx = ap_glue_tx,
-			.beacon_set = inic_wifi_beacon_set,
-			.beacon_stop = inic_wifi_beacon_stop,
-			.to_host = ap_glue_to_host,
-		};
 		static const inic_u8 zero_mac[6];
 
-		inic_ap_init(&g_ap, &ops, zero_mac);
+		inic_ap_init(&g_ap, &ap_ops0, zero_mac);
 		g_proto = &proto;
 		proto.ap_start = ap_glue_start;
 		proto.ap_stop = ap_glue_stop;

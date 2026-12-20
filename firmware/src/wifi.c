@@ -12,6 +12,7 @@
  */
 #include "wifi.h"
 #include "rt2800_regs.h"
+#include "wifi_calc.h"
 #include "util.h"
 
 #define KSEG1_BASE 0xA0000000u
@@ -902,20 +903,15 @@ static inic_u32 wifi_tx_pin_cfg(int channel, int tx_chains, int rx_chains)
 }
 
 /* Board band switch, as in the vendor RT3883 firmware:
- * clear CLKCFG0 bits 0 and 8, make GPIO1 bit 0 (GPIO24) an output,
- * then drive it high for 2.4 GHz and low for 5 GHz. */
-static void wifi_band_select(int channel)
+ * clear CLKCFG0 (0x1000002c) bit 8, make GPIO1 bit 0 (GPIO24) an output,
+ * then drive it low for 2.4 GHz and high for 5 GHz. */
+void inic_wifi_band_select(int channel)
 {
 	volatile inic_u32 *clkcfg0 = (volatile inic_u32 *)UNCACHED(0x1000002cu);
-	volatile inic_u32 *gpio_mode = (volatile inic_u32 *)UNCACHED(0x10000060u);
 	volatile inic_u32 *gpio1_dir = (volatile inic_u32 *)UNCACHED(0x1000064cu);
 	volatile inic_u32 *gpio1_set = (volatile inic_u32 *)UNCACHED(0x10000654u);
 	volatile inic_u32 *gpio1_reset = (volatile inic_u32 *)UNCACHED(0x10000658u);
 	inic_u32 value;
-
-	/* The vendor firmware clears GPIO_MODE early at boot; value 0 puts
-	 * the LNA_PE_A/G pins (GPIO 32..37) into their LNA function. */
-	*gpio_mode = 0;
 
 	value = *clkcfg0;
 	value &= ~0x100u;
@@ -923,9 +919,9 @@ static void wifi_band_select(int channel)
 
 	*gpio1_dir |= 1u;
 	if (channel <= 14)
-		*gpio1_set = 1u;
-	else
 		*gpio1_reset = 1u;
+	else
+		*gpio1_set = 1u;
 }
 
 int inic_wifi_set_channel(int channel)
@@ -952,7 +948,7 @@ int inic_wifi_set_channel(int channel)
 	if (!entry)
 		return -2;
 
-	wifi_band_select(channel);
+	inic_wifi_band_select(channel);
 
 	nic_conf0 = wifi_eeprom_read16(EEPROM_W_NIC_CONF0);
 	nic_conf1 = wifi_eeprom_read16(EEPROM_W_NIC_CONF1);
@@ -1045,33 +1041,28 @@ int inic_wifi_set_channel(int channel)
 	wifi_rfcsr_write(51, channel <= 14 ? 0x75 : 0x51);
 	wifi_rfcsr_write(52, channel <= 14 ? 0x45 : 0x05);
 
-	/* Default TX power from EEPROM. */
+	/*
+	 * TX power from EEPROM, as the vendor image does: invalid bytes fall
+	 * back to 5, RFCSR53..55 get power + 4 (clamped to 31), encoded with
+	 * TX_PWR_TO_RF_REG on 5 GHz. The vendor image does not touch
+	 * BBP109/110 during a channel switch, so neither do we.
+	 */
 	if (channel <= 14)
 		pwr_idx = (unsigned int)(channel - 1);
 	else
 		pwr_idx = i - 14;
 	if (channel <= 14) {
-		pwr1 = wifi_eeprom_byte(EEPROM_W_TXPOWER_BG1, pwr_idx) & 0x1f;
-		pwr2 = wifi_eeprom_byte(EEPROM_W_TXPOWER_BG2, pwr_idx) & 0x1f;
-		pwr3 = wifi_eeprom_byte(EEPROM_W_EXT_TXPOWER_BG3, pwr_idx) & 0x1f;
+		pwr1 = wifi_tx_power_norm(wifi_eeprom_byte(EEPROM_W_TXPOWER_BG1, pwr_idx));
+		pwr2 = wifi_tx_power_norm(wifi_eeprom_byte(EEPROM_W_TXPOWER_BG2, pwr_idx));
+		pwr3 = wifi_tx_power_norm(wifi_eeprom_byte(EEPROM_W_EXT_TXPOWER_BG3, pwr_idx));
 	} else {
-		inic_u8 p1 = wifi_eeprom_byte(EEPROM_W_TXPOWER_A1, pwr_idx) & 0x1f;
-		inic_u8 p2 = wifi_eeprom_byte(EEPROM_W_TXPOWER_A2, pwr_idx) & 0x1f;
-		inic_u8 p3 = wifi_eeprom_byte(EEPROM_W_EXT_TXPOWER_A3, pwr_idx) & 0x1f;
-
-		pwr1 = 0x48 | ((p1 & 0x18) << 1) | (p1 & 0x7);
-		pwr2 = 0x48 | ((p2 & 0x18) << 1) | (p2 & 0x7);
-		pwr3 = 0x48 | ((p3 & 0x18) << 1) | (p3 & 0x7);
+		pwr1 = wifi_tx_power_norm(wifi_eeprom_byte(EEPROM_W_TXPOWER_A1, pwr_idx));
+		pwr2 = wifi_tx_power_norm(wifi_eeprom_byte(EEPROM_W_TXPOWER_A2, pwr_idx));
+		pwr3 = wifi_tx_power_norm(wifi_eeprom_byte(EEPROM_W_EXT_TXPOWER_A3, pwr_idx));
 	}
-	wifi_rfcsr_write(53, pwr1);
-	wifi_rfcsr_write(54, pwr2);
-	wifi_rfcsr_write(55, pwr3);
-
-	bbp = (inic_u8)((pwr1 >> 5) | ((pwr2 & 0xe0) >> 1));
-	wifi_bbp_write(109, bbp);
-	bbp = wifi_bbp_read(110);
-	bbp = (inic_u8)((bbp & 0x0f) | ((pwr3 & 0xe0) >> 1));
-	wifi_bbp_write(110, bbp);
+	wifi_rfcsr_write(53, wifi_rf_power_reg(pwr1, channel > 14));
+	wifi_rfcsr_write(54, wifi_rf_power_reg(pwr2, channel > 14));
+	wifi_rfcsr_write(55, wifi_rf_power_reg(pwr3, channel > 14));
 
 	wifi_rfcsr_write(57, channel <= 14 ? 0x6e : 0x3e);
 

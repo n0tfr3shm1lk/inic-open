@@ -19,6 +19,7 @@
 #define SYS_SYSCFG1       0x14u
 #define SYS_CLKCFG1       0x30u
 #define SYS_RSTCTRL       0x34u
+#define SYS_GPIO_MODE     0x60u
 #define SYS_PCIE_CLK_GEN0 0x7cu
 #define SYS_PCIE_CLK_GEN1 0x80u
 
@@ -43,7 +44,6 @@
 #define PCI_VIRT_SIZE       0x00020000u
 
 #define RSTCTRL_PCIE        (1u << 23)
-#define CLKCFG1_PCI_CLK     (1u << 19)
 #define CLKCFG1_PCIE_CLK    (1u << 21)
 
 static inline inic_u32 sys_rd(unsigned int off)
@@ -102,7 +102,7 @@ static void tlb_map_pci_window(void)
 	inic_u32 pfn0 = (RT3883_MEM_BASE >> 12) << 6;
 	inic_u32 pfn1 = ((RT3883_MEM_BASE + 0x10000u) >> 12) << 6;
 
-	/* C=3 (uncached), D=1, V=1, G=1. */
+	/* C=2 (strongly uncached), D=1, V=1, G=1. */
 	__asm__ __volatile__(
 		"mtc0 %0, $10\n\t"
 		"mtc0 %1, $2\n\t"
@@ -113,7 +113,7 @@ static void tlb_map_pci_window(void)
 		"tlbwi\n\t"
 		"nop\n\t"
 		"nop\n\t"
-		: : "r"(ehi), "r"(pfn0 | 0x1fu), "r"(pfn1 | 0x1fu)
+		: : "r"(ehi), "r"(pfn0 | 0x17u), "r"(pfn1 | 0x17u)
 		: "$8", "memory");
 }
 
@@ -139,49 +139,36 @@ int inic_pci_init(void)
 	unsigned int i;
 	int link = 0;
 
+	/* Clock, GPIO and reset setup, matching the vendor RT3883 init. */
+	v = sys_rd(SYS_GPIO_MODE);
+	sys_wr(SYS_GPIO_MODE, (v & ~0x3800u) | 0x800u);
+	pci_delay_ms(20);
+
 	rst = sys_rd(SYS_RSTCTRL);
-	syscfg1 = sys_rd(SYS_SYSCFG1);
-	clkcfg1 = sys_rd(SYS_CLKCFG1);
-
-	/* Reset and clock setup, same sequence as mainline pci-rt3883.c. */
-	rst |= RSTCTRL_PCIE;
-	sys_wr(SYS_RSTCTRL, rst);
-
-	syscfg1 &= ~0x30u;
-	syscfg1 |= (2u << 4);
-	sys_wr(SYS_SYSCFG1, syscfg1);
-
-	v = sys_rd(SYS_PCIE_CLK_GEN0);
-	sys_wr(SYS_PCIE_CLK_GEN0, v & ~(1u << 31));
-
-	v = sys_rd(SYS_PCIE_CLK_GEN1);
-	v &= 0x80ffffffu;
-	sys_wr(SYS_PCIE_CLK_GEN1, v);
-	v = sys_rd(SYS_PCIE_CLK_GEN1);
-	v |= 0x0a000000u;
-	sys_wr(SYS_PCIE_CLK_GEN1, v);
-
-	v = sys_rd(SYS_PCIE_CLK_GEN0);
-	sys_wr(SYS_PCIE_CLK_GEN0, v | (1u << 31));
-
-	pci_delay_ms(50);
-
 	rst &= ~RSTCTRL_PCIE;
 	sys_wr(SYS_RSTCTRL, rst);
+	pci_delay_ms(5);
 
-	syscfg1 |= (1u << 8) | (1u << 7);
-	sys_wr(SYS_SYSCFG1, syscfg1);
-
-	clkcfg1 &= ~(CLKCFG1_PCI_CLK | CLKCFG1_PCIE_CLK);
+	clkcfg1 = sys_rd(SYS_CLKCFG1);
 	clkcfg1 |= CLKCFG1_PCIE_CLK;
 	sys_wr(SYS_CLKCFG1, clkcfg1);
-	sys_wr(SYS_RSTCTRL, rst);
-	pci_delay_ms(50);
+	pci_delay_ms(5);
 
-	/* De-assert the PCIe reset line and set the P2P bridge device number. */
-	pci_wr(PCI_PCICFG, 1u << 16);
+	sys_wr(SYS_PCIE_CLK_GEN0, 0xf771d081u);
+	sys_wr(SYS_PCIE_CLK_GEN1, 0x0a086907u);
+	pci_delay_ms(2);
+
+	syscfg1 = sys_rd(SYS_SYSCFG1);
+	syscfg1 |= (1u << 8);
+	sys_wr(SYS_SYSCFG1, syscfg1);
+	pci_delay_ms(20);
+
+	/* Pulse PCIRST and restore the P2P bridge device number, like vendor. */
+	pci_wr(PCI_PCICFG, 0x00000002u);
+	pci_delay_ms(50);
+	pci_wr(PCI_PCICFG, 0x00010000u);
 	(void)pci_rd(PCI_PCICFG);
-	pci_delay_ms(100);
+	pci_delay_ms(50);
 
 	for (i = 0; i < 100; i++) {
 		if (pci_rd(PCI_STATUS(1)) & 1u) {

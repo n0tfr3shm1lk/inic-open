@@ -8,6 +8,10 @@
  */
 #include "wifi.h"
 #include "util.h"
+#include "wifi53_fw.h"
+#include "rt5392_mac_init.h"
+#include "wifi53_power.h"
+#include "wifi.h"
 
 #define REG_AUX_CTRL        0x010cu
 #define REG_PBF_SYS_CTRL    0x0400u
@@ -24,14 +28,32 @@
 #define REG_MAC_STATUS_CFG  0x1200u
 #define REG_HOST_CMD_CSR    0x0404u
 #define REG_H2M_MAILBOX_CSR 0x7010u
+#define REG_H2M_MAILBOX_CID 0x7014u
+#define REG_H2M_MAILBOX_STATUS 0x701cu
 #define REG_H2M_BBP_AGENT   0x7028u
 #define REG_PWR_PIN_CFG     0x1204u
+#define REG_AUTOWAKEUP_CFG  0x1208u
 #define REG_FIRMWARE_BASE   0x2000u
 #define REG_TX_BAND_CFG     0x132cu
 #define REG_TX_PIN_CFG      0x1328u
 #define REG_CH_IDLE_STA     0x1130u
 #define REG_CH_BUSY_STA     0x1134u
 #define REG_CH_BUSY_STA_SEC 0x1138u
+#define REG_INT_SOURCE_CSR  0x0200u
+#define REG_DELAY_INT_CFG   0x0210u
+#define REG_TX_BASE_PTR2    0x0250u
+#define REG_TX_MAX_CNT2     0x0254u
+#define REG_TX_CTX_IDX2     0x0258u
+#define REG_TX_DTX_IDX2     0x025cu
+#define REG_RX_BASE_PTR     0x0290u
+#define REG_RX_MAX_CNT      0x0294u
+#define REG_RX_CRX_IDX      0x0298u
+#define REG_RX_DRX_IDX      0x029cu
+#define REG_TX_STA_FIFO     0x1718u
+#define REG_BCN_OFFSET0     0x042cu
+#define REG_BCN_OFFSET1     0x0430u
+#define REG_BCN_TIME_CFG    0x1114u
+#define REG_TBTT_SYNC_CFG   0x1118u
 
 #define MAC_SYS_CTRL_RESET_CSR  0x00000001u
 #define MAC_SYS_CTRL_RESET_BBP  0x00000002u
@@ -57,6 +79,22 @@
 #define WIFI_BUSY_COUNT 100u
 #define WIFI_BUSY_DELAY 100u
 
+#define WIFI53_TX_RING 4u
+#define WIFI53_RX_RING 8u
+#define WIFI53_TX_BUF_SIZE 2048u
+#define WIFI53_RX_BUF_SIZE 2048u
+#define WIFI53_RX_WI_SIZE 16u
+#define WIFI53_BEACON_SLOT_SIZE 0x200u
+#define WIFI53_TXWI_SIZE 16u
+
+#define WPDMA_GLO_CFG_BURST_SIZE    0x00000030u
+#define TX_STA_FIFO_VALID           0x00000001u
+
+#define BCN_TIME_CFG_TICKING        0x00010000u
+#define BCN_TIME_CFG_TSF_SYNC       0x00060000u
+#define BCN_TIME_CFG_TBTT_ENABLE    0x00080000u
+#define BCN_TIME_CFG_BEACON_GEN     0x00100000u
+
 extern volatile inic_u8 *inic_pci_reg_ptr(inic_u32 off);
 
 /* Extended EEPROM word indices (SDK layout, byte offset = 2 * word). */
@@ -67,7 +105,6 @@ extern volatile inic_u8 *inic_pci_reg_ptr(inic_u32 off);
 #define E53_W_TXPOWER_BG1 0x29u /* 0x52 */
 #define E53_W_TXPOWER_BG2 0x30u /* 0x60 */
 
-#define WIFI53_FW_SIZE 8192u
 
 inic_u8 wifi53_eeprom[INIC_WIFI_EEPROM_SIZE];
 static inic_u8 wifi53_fw[WIFI53_FW_SIZE];
@@ -83,6 +120,14 @@ static inic_u32 wifi53_mac_status;
 static inic_u32 wifi53_rfcsr8;
 static inic_u32 wifi53_rfcsr9;
 static inic_u32 wifi53_bbp66;
+
+static inic_u32 wifi53_tx_desc[WIFI53_TX_RING][4] __attribute__((aligned(64)));
+static inic_u8 wifi53_tx_wi[WIFI53_TX_RING][16] __attribute__((aligned(16)));
+static inic_u8 wifi53_tx_buf[WIFI53_TX_RING][WIFI53_TX_BUF_SIZE] __attribute__((aligned(16)));
+static inic_u32 wifi53_rx_desc[WIFI53_RX_RING][4] __attribute__((aligned(64)));
+static inic_u8 wifi53_rx_buf[WIFI53_RX_RING][WIFI53_RX_BUF_SIZE] __attribute__((aligned(16)));
+static inic_u32 wifi53_tx_idx;
+static inic_u32 wifi53_rx_idx;
 
 static void wifi53_delay(volatile inic_u32 n)
 {
@@ -122,28 +167,72 @@ static int r53_wait(inic_u32 off, inic_u32 mask, inic_u32 want)
 	return -1;
 }
 
+/*
+ * RT5392 BBP access goes through the MCU BBP agent: write the command to
+ * H2M_BBP_AGENT, then trigger MCU command 0x80 with H2M_MAILBOX_CSR set to
+ * 0x01000000.  This is what the vendor driver does (FUN_80057964); direct
+ * BBP_CSR_CFG (0x101c) access does not work on RT5392.
+ */
+#define BBP_AGENT_CMD_WRITE 0x000a0000u
+#define BBP_AGENT_CMD_READ  0x000b0000u
+#define BBP_AGENT_BUSY      0x00020000u
+#define HOST_CMD_BBP_AGENT  0x00000080u
+
+static int r53_bbp_agent_wait(void)
+{
+	inic_u32 i, reg;
+
+	for (i = 0; i < 100u; i++) {
+		reg = r53_read(REG_H2M_BBP_AGENT);
+		if (!(reg & BBP_AGENT_BUSY))
+			return 0;
+		if ((i % 20u) == 19u)
+			r53_write(REG_H2M_BBP_AGENT, reg & ~BBP_AGENT_BUSY);
+		wifi53_delay_us(10);
+	}
+	return -1;
+}
+
+static void r53_bbp_agent_trigger(inic_u32 cmd)
+{
+	r53_write(REG_H2M_BBP_AGENT, cmd);
+	r53_write(REG_H2M_MAILBOX_CSR, 0x01000000u);
+	r53_write(REG_HOST_CMD_CSR, HOST_CMD_BBP_AGENT);
+}
+
 static void r53_bbp_write(inic_u8 word, inic_u8 value)
 {
-	if (r53_wait(REG_BBP_CSR_CFG, BBP_CSR_CFG_BUSY, 0))
+	if (r53_bbp_agent_wait())
 		return;
-	r53_write(REG_BBP_CSR_CFG,
-		  BBP_CSR_CFG_BBP_RW_MODE | BBP_CSR_CFG_BUSY |
-		  ((inic_u32)word << 8) | value);
+	r53_bbp_agent_trigger(BBP_AGENT_CMD_WRITE |
+			      ((inic_u32)word << 8) | value);
+	/* Wait for the MCU to accept the command. */
+	if (r53_bbp_agent_wait()) {
+		inic_u32 reg = r53_read(REG_H2M_BBP_AGENT);
+		r53_write(REG_H2M_BBP_AGENT, reg & ~BBP_AGENT_BUSY);
+	}
 }
 
 static inic_u8 r53_bbp_read(inic_u8 word)
 {
-	inic_u32 reg;
+	inic_u32 attempt, i, reg;
 
-	if (r53_wait(REG_BBP_CSR_CFG, BBP_CSR_CFG_BUSY, 0))
-		return 0xff;
-	r53_write(REG_BBP_CSR_CFG,
-		  BBP_CSR_CFG_BBP_RW_MODE | BBP_CSR_CFG_BUSY |
-		  BBP_CSR_CFG_READ_CONTROL | ((inic_u32)word << 8));
-	if (r53_wait(REG_BBP_CSR_CFG, BBP_CSR_CFG_BUSY, 0))
-		return 0xff;
-	reg = r53_read(REG_BBP_CSR_CFG);
-	return (inic_u8)(reg & BBP_CSR_CFG_VALUE);
+	for (attempt = 0; attempt < 100u; attempt++) {
+		if (r53_bbp_agent_wait())
+			break;
+		r53_bbp_agent_trigger(BBP_AGENT_CMD_READ |
+				      ((inic_u32)word << 8));
+		wifi53_delay_us(100);
+		for (i = 0; i < 100u; i++) {
+			reg = r53_read(REG_H2M_BBP_AGENT);
+			if (!(reg & BBP_AGENT_BUSY))
+				break;
+		}
+		if (!(reg & BBP_AGENT_BUSY) &&
+		    ((reg & 0x0000ff00u) == ((inic_u32)word << 8)))
+			return (inic_u8)(reg & BBP_CSR_CFG_VALUE);
+	}
+	return 0xff;
 }
 
 static void r53_rfcsr_write(inic_u8 word, inic_u8 value)
@@ -239,6 +328,14 @@ static int r53_init_mac(void)
 	r53_write(REG_WPDMA_GLO_CFG, reg);
 	r53_write(REG_WPDMA_RST_IDX, WPDMA_RST_IDX_ALL);
 
+	/* rt2800mmio_init_registers(): PBF reset, PCIe clock, power pins. */
+	r53_write(REG_PBF_SYS_CTRL, 0x00000e1fu);
+	r53_write(REG_PBF_SYS_CTRL, 0x00000e00u);
+	reg = r53_read(REG_AUX_CTRL);
+	reg |= 0x00000402u; /* WAKE_PCIE_EN | FORCE_PCIE_CLK */
+	r53_write(REG_AUX_CTRL, reg);
+	r53_write(REG_PWR_PIN_CFG, 0x00000003u);
+
 	r53_write(REG_MAC_SYS_CTRL, MAC_SYS_CTRL_RESET_CSR | MAC_SYS_CTRL_RESET_BBP);
 	r53_write(REG_MAC_SYS_CTRL, 0);
 
@@ -264,24 +361,82 @@ static int r53_init_mac(void)
 
 static void r53_init_bbp(void)
 {
-	inic_u16 nic0, nic1;
-	inic_u8 value;
-
-	r53_bbp4_mac_if_ctrl();
-
-	r53_bbp_write(31, 0x08);
+	/* Vendor RT5392 BBP init, first part (from the vendor log). */
 	r53_bbp_write(65, 0x2c);
 	r53_bbp_write(66, 0x38);
 	r53_bbp_write(68, 0x0b);
 	r53_bbp_write(69, 0x12);
-	r53_bbp_write(73, 0x13);
-	r53_bbp_write(75, 0x46);
-	r53_bbp_write(76, 0x28);
-	r53_bbp_write(77, 0x59);
 	r53_bbp_write(70, 0x0a);
+	r53_bbp_write(73, 0x10);
+	r53_bbp_write(81, 0x37);
+	r53_bbp_write(82, 0x62);
+	r53_bbp_write(83, 0x6a);
+	r53_bbp_write(84, 0x99);
+	r53_bbp_write(86, 0x00);
+	r53_bbp_write(91, 0x04);
+	r53_bbp_write(92, 0x00);
+	r53_bbp_write(103, 0x00);
+	r53_bbp_write(105, 0x05);
+	r53_bbp_write(106, 0x35);
 	r53_bbp_write(79, 0x13);
 	r53_bbp_write(80, 0x05);
 	r53_bbp_write(81, 0x33);
+}
+
+static void r53_init_rfcsr(void)
+{
+	static const inic_u8 rf_table[64] = {
+		[1] = 0x17, [3] = 0x88, [5] = 0x10, [6] = 0xe0,
+		[7] = 0x00, [10] = 0x53, [11] = 0x4a, [12] = 0x46,
+		[13] = 0x9f, [14] = 0x00, [15] = 0x00, [16] = 0x00,
+		[18] = 0x23, [19] = 0x4d, [20] = 0x00, [21] = 0x8d,
+		[22] = 0x20, [23] = 0x0b, [24] = 0x44, [25] = 0x80,
+		[26] = 0x82, [27] = 0x09, [28] = 0x00, [29] = 0x10,
+		[30] = 0x10, [31] = 0x80, [32] = 0x80, [33] = 0xc0,
+		[34] = 0x07, [35] = 0x12, [36] = 0x00, [37] = 0x08,
+		[38] = 0x89, [39] = 0x1b, [40] = 0x0f, [41] = 0xbb,
+		[42] = 0xd5, [43] = 0x9b, [44] = 0x0e, [45] = 0xa2,
+		[46] = 0x73, [47] = 0x0c, [48] = 0x10, [49] = 0x94,
+		[50] = 0x94, [51] = 0x3a, [52] = 0x48, [53] = 0x44,
+		[54] = 0x38, [55] = 0x43, [56] = 0xa1, [57] = 0x00,
+		[58] = 0x39, [59] = 0x07, [60] = 0x45, [61] = 0x91,
+		[62] = 0x39, [63] = 0x00,
+	};
+	unsigned int i;
+
+	/* Vendor RT5392 RF init: RF1=0x17, RF2=0x80, table, RF2=0x80. */
+	r53_rfcsr_write(1, 0x17);
+	r53_rfcsr_write(2, 0x80);
+	for (i = 0; i < 64u; i++) {
+		if (i == 0 || i == 1 || i == 2 || i == 4 || i == 8 ||
+		    i == 9 || i == 17)
+			continue;
+		r53_rfcsr_write((inic_u8)i, rf_table[i]);
+	}
+	r53_rfcsr_write(2, 0x80);
+
+	/* Vendor RT5392 BBP init, second part. */
+	r53_bbp_read(152);
+	r53_bbp_write(152, 0xa8);
+	r53_bbp_write(79, 0x13);
+	r53_bbp_write(80, 0x05);
+	r53_bbp_write(81, 0x33);
+	r53_bbp_write(103, 0xc0);
+	r53_bbp_read(138);
+	r53_bbp_write(138, 0x03);
+	r53_rfcsr_write(26, r53_rfcsr_read(26));
+	r53_rfcsr_write(27, r53_rfcsr_read(27));
+	r53_bbp_read(4);
+	r53_bbp_write(4, 0x40);
+	r53_rfcsr_read(30);
+	r53_rfcsr_write(30, 0x10);
+	r53_bbp_read(105);
+	r53_bbp_write(105, 0x05);
+	r53_bbp_read(4);
+	r53_bbp_write(4, 0x40);
+
+	r53_bbp_write(68, 0x0b);
+	r53_bbp_write(77, 0x59);
 	r53_bbp_write(82, 0x62);
 	r53_bbp_write(83, 0x7a);
 	r53_bbp_write(84, 0x9a);
@@ -294,65 +449,31 @@ static void r53_init_bbp(void)
 	r53_bbp_write(103, 0xc0);
 	r53_bbp_write(104, 0x92);
 	r53_bbp_write(105, 0x3c);
-	r53_bbp_write(106, 0x12);
 	r53_bbp_write(128, 0x12);
+	r53_bbp_write(148, 0x84);
+	r53_bbp_write(106, 0x12);
+	r53_bbp_write(31, 0x08);
 	r53_bbp_write(134, 0xd0);
 	r53_bbp_write(135, 0xf6);
-
-	nic0 = r53_eeprom_read16(E53_W_NIC_CONF0);
-	value = r53_bbp_read(138);
-	if (((nic0 >> 4) & 0x0f) == 1)
-		value |= 0x20;
-	if ((nic0 & 0x0f) == 1)
-		value &= (inic_u8)~0x02;
-	r53_bbp_write(138, value);
-
-	nic1 = r53_eeprom_read16(E53_W_NIC_CONF1);
-	value = r53_bbp_read(152);
-	if (((nic1 >> 8) & 3) == 3)
-		value |= 0x80;
-	else
-		value &= (inic_u8)~0x80;
-	r53_bbp_write(152, value);
-
-	r53_bbp_write(142, 0x01);
-	r53_bbp_write(143, 0x39);
-}
-
-static void r53_init_rfcsr(void)
-{
-	static const inic_u8 rf_table[64] = {
-		[1] = 0x17, [3] = 0x88, [5] = 0x10, [6] = 0xe0,
-		[7] = 0x00, [10] = 0x53, [11] = 0x4a, [12] = 0x46,
-		[13] = 0x9f, [14] = 0x00, [15] = 0x00, [16] = 0x00,
-		[18] = 0x03, [19] = 0x4d, [20] = 0x00, [21] = 0x8d,
-		[22] = 0x20, [23] = 0x0b, [24] = 0x44, [25] = 0x80,
-		[26] = 0x82, [27] = 0x09, [28] = 0x00, [29] = 0x10,
-		[30] = 0x10, [31] = 0x80, [32] = 0x20, [33] = 0xc0,
-		[34] = 0x07, [35] = 0x12, [36] = 0x00, [37] = 0x08,
-		[38] = 0x89, [39] = 0x1b, [40] = 0x0f, [41] = 0xbb,
-		[42] = 0xd5, [43] = 0x9b, [44] = 0x0e, [45] = 0xa2,
-		[46] = 0x73, [47] = 0x0c, [48] = 0x10, [49] = 0x94,
-		[50] = 0x94, [51] = 0x3a, [52] = 0x48, [53] = 0x44,
-		[54] = 0x38, [55] = 0x43, [56] = 0xa1, [57] = 0x00,
-		[58] = 0x39, [59] = 0x07, [60] = 0x45, [61] = 0x91,
-		[62] = 0x39, [63] = 0x07,
-	};
-	unsigned int i;
-
-	r53_rf_init_calibration(2);
-	for (i = 0; i < 64; i++) {
-		if (i == 0 || i == 2 || i == 4 || i == 8 || i == 9 || i == 17)
-			continue;
-		r53_rfcsr_write((inic_u8)i, rf_table[i]);
-	}
-
-	/* normal_mode_setup_5xxx */
-	r53_bbp_write(138, r53_bbp_read(138));
-	r53_rfcsr_write(38, (inic_u8)(r53_rfcsr_read(38) & ~0x20u));
-	r53_rfcsr_write(39, (inic_u8)(r53_rfcsr_read(39) & ~0x80u));
-	r53_bbp4_mac_if_ctrl();
-	r53_rfcsr_write(30, (inic_u8)((r53_rfcsr_read(30) & ~0x18u) | 0x10u));
+	r53_bbp_write(75, 0x4e);
+	r53_bbp_write(76, 0x30);
+	r53_bbp_write(75, 0x46);
+	r53_bbp_write(76, 0x28);
+	r53_bbp_write(70, 0x0a);
+	r53_bbp_write(73, 0x13);
+	r53_bbp_read(3);
+	r53_bbp_write(3, 0x08);
+	r53_bbp_write(103, 0xc0);
+	r53_bbp_read(31);
+	r53_bbp_write(31, 0x08);
+	r53_bbp_read(47);
+	r53_bbp_write(47, 0x80);
+	r53_rfcsr_read(27);
+	r53_rfcsr_write(27, 0x42);
+	r53_bbp_read(3);
+	r53_bbp_read(4);
+	r53_bbp_write(4, 0x50);
+	r53_bbp_write(3, 0x28);
 
 	/* led_open_drain_enable */
 	r53_write(REG_OPT_14_CSR, r53_read(REG_OPT_14_CSR) | 1u);
@@ -378,28 +499,58 @@ int inic_wifi53_set_fw(inic_u32 offset, const inic_u8 *data, inic_u32 len)
 	return 0;
 }
 
+/* WPDMA_GLO_CFG as set by rt2800_disable_wpdma(). */
+static void r53_disable_wpdma(void)
+{
+	inic_u32 reg = r53_read(REG_WPDMA_GLO_CFG);
+
+	reg &= ~0x0000000fu; /* ENABLE_TX/RX_DMA, TX/RX_DMA_BUSY */
+	reg |= WPDMA_GLO_CFG_TX_WRITEBACK;
+	r53_write(REG_WPDMA_GLO_CFG, reg);
+}
+
+/*
+ * MCU firmware load, following rt2800_load_firmware() with the PCIe
+ * rt2800pci_write_firmware() (checked against mainline Linux):
+ * autowakeup off, wait for MAC_CSR0, PCIe clock/wake, PWR_PIN_CFG = 2,
+ * DMA off, copy, start the MCU, wait for PBF ready, DMA off, init the
+ * H2M agent/mailbox.
+ */
 static int r53_load_firmware(void)
 {
 	inic_u32 reg, i;
 
 	if (!wifi53_fw_loaded)
 		return -4;
+	if (!wifi53_fw_crc_ok(wifi53_fw, WIFI53_FW_SIZE))
+		return -7; /* corrupt or wrong image (CRC in the last 2 bytes) */
 
-	/* PCIe clock/wake setup for RT5392, as in rt2800_load_firmware. */
+	/*
+	 * Disable autowakeup first, otherwise the firmware load can hang
+	 * forever when the interface is brought up again.
+	 */
+	r53_write(REG_AUTOWAKEUP_CFG, 0x00000000u);
+
+	/* Wait for stable hardware (MAC_CSR0 must read a real value). */
+	for (i = 0; i < WIFI_BUSY_COUNT; i++) {
+		reg = r53_read(0x1000u);
+		if (reg != 0 && reg != 0xffffffffu)
+			break;
+		wifi53_delay_us(1000);
+	}
+	if (i == WIFI_BUSY_COUNT)
+		return -6;
+
+	/* PCIe clock/wake setup for RT5392. */
 	reg = r53_read(REG_AUX_CTRL);
 	reg |= 0x00000402u; /* WAKE_PCIE_EN | FORCE_PCIE_CLK */
 	r53_write(REG_AUX_CTRL, reg);
 	r53_write(REG_PWR_PIN_CFG, 0x00000002u);
 
-	/* Stop WPDMA before loading the MCU firmware. */
-	reg = r53_read(REG_WPDMA_GLO_CFG);
-	reg &= ~0x0000000fu;
-	reg |= WPDMA_GLO_CFG_TX_WRITEBACK;
-	r53_write(REG_WPDMA_GLO_CFG, reg);
-	r53_write(REG_WPDMA_RST_IDX, WPDMA_RST_IDX_ALL);
+	r53_disable_wpdma();
 
 	/* Host program RAM write selection and 8 KiB firmware copy. */
-	r53_write(REG_PBF_SYS_CTRL, 0x00010000u);
+	r53_write(REG_PBF_SYS_CTRL, 0x00010000u); /* HOST_RAM_WRITE */
 	for (i = 0; i < WIFI53_FW_SIZE; i += 4) {
 		inic_u32 w = (inic_u32)wifi53_fw[i] |
 			((inic_u32)wifi53_fw[i + 1] << 8) |
@@ -407,8 +558,15 @@ static int r53_load_firmware(void)
 			((inic_u32)wifi53_fw[i + 3] << 24);
 		r53_write(REG_FIRMWARE_BASE + i, w);
 	}
+	/* Flush posted PCIe writes before starting the MCU. */
+	(void)r53_read(REG_FIRMWARE_BASE);
+	__asm__ __volatile__("sync" ::: "memory");
 	r53_write(REG_PBF_SYS_CTRL, 0x00000000u);
 	r53_write(REG_PBF_SYS_CTRL, 0x00000001u);
+
+	/* rt2800pci_write_firmware(): init the BBP agent and mailbox. */
+	r53_write(REG_H2M_BBP_AGENT, 0);
+	r53_write(REG_H2M_MAILBOX_CSR, 0);
 
 	/* Wait for the MCU/PBF to become ready. */
 	for (i = 0; i < WIFI_BUSY_COUNT; i++) {
@@ -419,10 +577,398 @@ static int r53_load_firmware(void)
 	if (i == WIFI_BUSY_COUNT)
 		return -5;
 
+	/* Disable DMA again; it is re-enabled when the radio is enabled. */
+	r53_disable_wpdma();
+
+	/* rt2800_load_firmware(): initialise the firmware interface. */
 	r53_write(REG_H2M_BBP_AGENT, 0);
 	r53_write(REG_H2M_MAILBOX_CSR, 0);
 	wifi53_delay_us(1000);
 	return 0;
+}
+
+static volatile inic_u32 *r53_dma_url(const void *p)
+{
+	return (volatile inic_u32 *)(0xA0000000u |
+				     ((inic_u32)p & 0x1fffffffu));
+}
+
+static volatile inic_u8 *r53_dma_url8(const void *p)
+{
+	return (volatile inic_u8 *)(0xA0000000u |
+				    ((inic_u32)p & 0x1fffffffu));
+}
+
+static inic_u32 r53_dma_phys(const void *p)
+{
+	return (inic_u32)p & 0x1fffffffu;
+}
+
+static void r53_dma_zero(void *p, inic_u32 len)
+{
+	volatile inic_u8 *d = r53_dma_url8(p);
+	inic_u32 i;
+
+	for (i = 0; i < len; i++)
+		d[i] = 0;
+}
+
+static void r53_dma_init(void)
+{
+	unsigned int i;
+	volatile inic_u32 *d;
+	inic_u32 reg;
+
+	r53_dma_zero(wifi53_tx_desc, sizeof(wifi53_tx_desc));
+	r53_dma_zero(wifi53_tx_wi, sizeof(wifi53_tx_wi));
+	r53_dma_zero(wifi53_rx_desc, sizeof(wifi53_rx_desc));
+	wifi53_tx_idx = 0;
+	wifi53_rx_idx = 0;
+
+	r53_write(REG_WPDMA_GLO_CFG, WPDMA_GLO_CFG_BURST_SIZE |
+		  WPDMA_GLO_CFG_TX_WRITEBACK);
+	r53_write(REG_DELAY_INT_CFG, 0);
+
+	r53_write(REG_TX_BASE_PTR2, r53_dma_phys(wifi53_tx_desc));
+	r53_write(REG_TX_MAX_CNT2, WIFI53_TX_RING);
+	r53_write(REG_TX_CTX_IDX2, 0);
+	r53_write(REG_TX_DTX_IDX2, 0);
+
+	for (i = 0; i < WIFI53_RX_RING; i++) {
+		d = r53_dma_url(wifi53_rx_desc[i]);
+		d[0] = r53_dma_phys(wifi53_rx_buf[i]);
+		d[1] = 0;
+		d[2] = 0;
+		d[3] = 0;
+	}
+	r53_write(REG_RX_BASE_PTR, r53_dma_phys(wifi53_rx_desc));
+	r53_write(REG_RX_MAX_CNT, WIFI53_RX_RING);
+	r53_write(REG_RX_CRX_IDX, WIFI53_RX_RING - 1);
+	r53_write(REG_RX_DRX_IDX, 0);
+
+	r53_write(REG_WPDMA_GLO_CFG,
+		  WPDMA_GLO_CFG_BURST_SIZE | WPDMA_GLO_CFG_TX_WRITEBACK |
+		  WPDMA_GLO_CFG_ENABLE_TX_DMA | WPDMA_GLO_CFG_ENABLE_RX_DMA);
+	__asm__ __volatile__("sync" ::: "memory");
+
+	reg = r53_read(REG_MAC_SYS_CTRL);
+	reg &= ~MAC_SYS_CTRL_ENABLE_RX;
+	r53_write(REG_MAC_SYS_CTRL, reg);
+	wifi53_delay_us(50);
+	reg |= MAC_SYS_CTRL_ENABLE_TX | MAC_SYS_CTRL_ENABLE_RX;
+	r53_write(REG_MAC_SYS_CTRL, reg);
+}
+
+int inic_wifi53_tx(const struct inic_wifi_tx_req *req, const inic_u8 *frame,
+		   inic_u32 len, struct inic_wifi_tx_rsp *rsp)
+{
+	volatile inic_u32 *d;
+	volatile inic_u8 *wi, *buf;
+	inic_u32 idx, phys_wi, phys_buf, word0, word1, phymode, mcs, ack;
+	inic_u32 i, dtx, fifo = 0;
+
+	if (!wifi53_inited)
+		return -1;
+	if (!req || !rsp || !frame || len < 10 || len > WIFI53_TX_BUF_SIZE)
+		return -2;
+	if (wifi53_channel == 0)
+		return -4;
+
+	idx = wifi53_tx_idx;
+	d = r53_dma_url(wifi53_tx_desc[idx]);
+	wi = r53_dma_url8(wifi53_tx_wi[idx]);
+	buf = r53_dma_url8(wifi53_tx_buf[idx]);
+	phys_wi = r53_dma_phys(wifi53_tx_wi[idx]);
+	phys_buf = r53_dma_phys(wifi53_tx_buf[idx]);
+
+	for (i = 0; i < len; i++)
+		buf[i] = frame[i];
+	for (i = 0; i < 16; i++)
+		wi[i] = 0;
+
+	if (req->rate < 4) {
+		phymode = 0;
+		mcs = req->rate & 0x7f;
+	} else {
+		phymode = 1;
+		mcs = (req->rate - 4) & 0x7f;
+	}
+	if (mcs > 7 && phymode == 1)
+		mcs = 7;
+	ack = req->flags & INIC_WIFI_TXF_ACK;
+
+	word0 = (phymode << 30) | (mcs << 16) | (3u << 8);
+	if (req->flags & INIC_WIFI_TXF_TS)
+		word0 |= 1u << 3;
+	word1 = ack | (0xffu << 8) | ((len & 0x0fff) << 16) | (5u << 28);
+	wi[0] = (inic_u8)word0;
+	wi[1] = (inic_u8)(word0 >> 8);
+	wi[2] = (inic_u8)(word0 >> 16);
+	wi[3] = (inic_u8)(word0 >> 24);
+	wi[4] = (inic_u8)word1;
+	wi[5] = (inic_u8)(word1 >> 8);
+	wi[6] = (inic_u8)(word1 >> 16);
+	wi[7] = (inic_u8)(word1 >> 24);
+
+	d[0] = phys_wi;
+	d[1] = (len & 0x3fffu) | 0x4000u | (16u << 16);
+	d[2] = phys_buf;
+	d[3] = 0x01000000u | 0x04000000u;
+	__asm__ __volatile__("sync" ::: "memory");
+	wifi53_tx_idx = (idx + 1) % WIFI53_TX_RING;
+	r53_write(REG_TX_CTX_IDX2, wifi53_tx_idx);
+
+	dtx = idx;
+	for (i = 0; i < 20000; i++) {
+		dtx = r53_read(REG_TX_DTX_IDX2);
+		if (dtx == wifi53_tx_idx)
+			break;
+		wifi53_delay(10);
+	}
+	for (i = 0; i < 100; i++) {
+		fifo = r53_read(REG_TX_STA_FIFO);
+		if (fifo & TX_STA_FIFO_VALID)
+			break;
+		wifi53_delay(10);
+	}
+
+	inic_memset(rsp, 0, sizeof(*rsp));
+	rsp->status = (dtx == wifi53_tx_idx) ? 0 : -3;
+	rsp->dtx = dtx;
+	rsp->tx_fifo = fifo;
+	return 0;
+}
+
+int inic_wifi53_rx(struct inic_wifi_rx_rsp *rsp, inic_u8 *frame, inic_u32 maxlen)
+{
+	volatile inic_u32 *d;
+	volatile inic_u8 *wi, *buf;
+	inic_u32 idx, w0, w1, w2, w3, w4, len, i, hdrlen = 0, pad = 0;
+	inic_u32 intr;
+
+	if (!wifi53_inited)
+		return -1;
+	if (!rsp || !frame)
+		return -2;
+
+	idx = wifi53_rx_idx;
+	d = r53_dma_url(wifi53_rx_desc[idx]);
+	if (!(d[1] & 0x80000000u)) {
+		inic_memset(rsp, 0, sizeof(*rsp));
+		rsp->status = -1;
+		return 0;
+	}
+
+	intr = r53_read(REG_INT_SOURCE_CSR);
+	if (intr)
+		r53_write(REG_INT_SOURCE_CSR, intr);
+
+	wi = r53_dma_url8(wifi53_rx_buf[idx]);
+	buf = wi + WIFI53_RX_WI_SIZE;
+	w0 = (inic_u32)wi[0] | ((inic_u32)wi[1] << 8) |
+	     ((inic_u32)wi[2] << 16) | ((inic_u32)wi[3] << 24);
+	w1 = (inic_u32)wi[4] | ((inic_u32)wi[5] << 8) |
+	     ((inic_u32)wi[6] << 16) | ((inic_u32)wi[7] << 24);
+	w2 = (inic_u32)wi[8] | ((inic_u32)wi[9] << 8) |
+	     ((inic_u32)wi[10] << 16) | ((inic_u32)wi[11] << 24);
+	w3 = (inic_u32)wi[12] | ((inic_u32)wi[13] << 8) |
+	     ((inic_u32)wi[14] << 16) | ((inic_u32)wi[15] << 24);
+	w4 = 0;
+
+	len = (w0 >> 16) & 0x0fff;
+	if (len > WIFI53_RX_BUF_SIZE - WIFI53_RX_WI_SIZE)
+		len = WIFI53_RX_BUF_SIZE - WIFI53_RX_WI_SIZE;
+	if (len > maxlen)
+		len = maxlen;
+
+	if (d[3] & 0x4000u) {
+		hdrlen = 24;
+		if (len >= 2) {
+			inic_u8 fc0 = buf[0];
+			if ((fc0 & 0x0c) == 0x08)
+				hdrlen += 2;
+			if (fc0 & 0x80)
+				hdrlen += 2;
+			if (fc0 & 0x03)
+				hdrlen += 2;
+		}
+		if (hdrlen > 0 && hdrlen < len) {
+			pad = (0u - hdrlen) & 3u;
+			if (pad && hdrlen + pad > len)
+				pad = 0;
+		}
+	}
+	for (i = 0; i < len; i++) {
+		if (pad && i >= hdrlen) {
+			if (i + pad < len)
+				frame[i] = buf[i + pad];
+			else
+				frame[i] = buf[i];
+		} else {
+			frame[i] = buf[i];
+		}
+	}
+	if (pad)
+		len -= pad;
+
+	d[1] = 0;
+	__asm__ __volatile__("sync" ::: "memory");
+	r53_write(REG_RX_CRX_IDX, idx);
+	wifi53_rx_idx = (idx + 1) % WIFI53_RX_RING;
+
+	inic_memset(rsp, 0, sizeof(*rsp));
+	rsp->status = 0;
+	rsp->len = len;
+	rsp->rxwi0 = w0;
+	rsp->rxwi1 = w1;
+	rsp->rxwi2 = w2;
+	rsp->rxwi3 = w3;
+	rsp->rxwi4 = w4;
+	return 0;
+}
+
+int inic_wifi53_beacon_set(const inic_u8 *frame, inic_u32 len,
+			   inic_u32 interval_tu, int band5)
+{
+	static inic_u8 blk[WIFI53_BEACON_SLOT_SIZE];
+	inic_u32 base = rt5392_beacon_base(0), word0, word1, total, i, reg;
+
+	(void)band5;
+	if (!wifi53_inited)
+		return -1;
+	if (!frame || len < 24 || len + WIFI53_TXWI_SIZE > WIFI53_BEACON_SLOT_SIZE ||
+	    interval_tu < 1 || interval_tu > 0xffffu / 16u)
+		return -2;
+
+	reg = r53_read(REG_BCN_TIME_CFG);
+	reg &= ~(BCN_TIME_CFG_TICKING | BCN_TIME_CFG_TSF_SYNC |
+		 BCN_TIME_CFG_TBTT_ENABLE | BCN_TIME_CFG_BEACON_GEN);
+	r53_write(REG_BCN_TIME_CFG, reg);
+
+	word0 = (1u << 3); /* TS; TXOP = HTTXOP (0), as mainline does for beacons */
+	word1 = (7u << 28) | (1u << 1) | (0xffu << 8) |
+		((len & 0x0fffu) << 16);
+
+	inic_memset(blk, 0, sizeof(blk));
+	inic_put_le32(blk + 0, word0);
+	inic_put_le32(blk + 4, word1);
+	inic_memcpy(blk + WIFI53_TXWI_SIZE, frame, len);
+	total = (WIFI53_TXWI_SIZE + len + 3u) & ~3u;
+	for (i = 0; i < total; i += 4)
+		r53_write(base + i, inic_get_le32(blk + i));
+
+	reg = r53_read(REG_TBTT_SYNC_CFG);
+	reg &= ~0x00ffffffu;
+	reg |= (32u << 8) | (1u << 16);
+	r53_write(REG_TBTT_SYNC_CFG, reg);
+	r53_write(REG_BCN_OFFSET0, 0x000000e0u);
+	r53_write(REG_BCN_OFFSET1, 0x00000000u);
+	reg = r53_read(REG_MAC_BSSID_DW1);
+	reg = (reg & ~0xff000000u) | (0u << 24);
+	r53_write(REG_MAC_BSSID_DW1, reg);
+
+	reg = r53_read(REG_BCN_TIME_CFG);
+	reg &= ~0x0000ffffu;
+	reg |= interval_tu * 16u;
+	reg |= BCN_TIME_CFG_TICKING | (3u << 17) |
+	       BCN_TIME_CFG_TBTT_ENABLE | BCN_TIME_CFG_BEACON_GEN;
+	r53_write(REG_BCN_TIME_CFG, reg);
+	return 0;
+}
+
+void inic_wifi53_beacon_stop(void)
+{
+	inic_u32 reg, base = rt5392_beacon_base(0), i;
+
+	if (!wifi53_inited)
+		return;
+	reg = r53_read(REG_BCN_TIME_CFG);
+	reg &= ~(BCN_TIME_CFG_TBTT_ENABLE | BCN_TIME_CFG_BEACON_GEN);
+	r53_write(REG_BCN_TIME_CFG, reg);
+	for (i = 0; i < WIFI53_TXWI_SIZE; i += 4)
+		r53_write(base + i, 0);
+}
+
+int inic_wifi53_get_mac(inic_u8 mac[6])
+{
+	inic_u32 i, any = 0;
+
+	if (!wifi53_eeprom_loaded)
+		return -1;
+	for (i = 0; i < 6; i++) {
+		mac[i] = wifi53_eeprom[4 + i];
+		any |= mac[i];
+	}
+	return any ? 0 : -1;
+}
+
+/*
+ * MCU mailbox commands (rt2800_mcu_request / rt2800pci_mcu_status and the
+ * vendor AsicSendCommandToMcu / AsicCheckCommanOk).
+ */
+#define WIFI53_MCU_SLEEP   0x30u
+#define WIFI53_MCU_WAKEUP  0x31u
+#define WIFI53_TOKEN_RADIO_OFF 2u
+#define WIFI53_TOKEN_WAKEUP    3u
+
+static inic_u32 wifi53_mcu_wake_status; /* 0 = ok, else -1 busy / -2 no ack */
+
+static int r53_mcu_request(inic_u8 cmd, inic_u8 token, inic_u8 arg0, inic_u8 arg1)
+{
+	inic_u32 i;
+
+	/* Wait until the MCU owns no pending command (OWNER byte clear). */
+	for (i = 0; i < WIFI_BUSY_COUNT; i++) {
+		if (!(r53_read(REG_H2M_MAILBOX_CSR) & 0xff000000u))
+			break;
+		wifi53_delay_us(100);
+	}
+	if (i == WIFI_BUSY_COUNT)
+		return -1;
+	r53_write(REG_H2M_MAILBOX_CSR, 0x01000000u | ((inic_u32)token << 16) |
+		  ((inic_u32)arg1 << 8) | arg0);
+	r53_write(REG_HOST_CMD_CSR, cmd);
+	return 0;
+}
+
+static int r53_mcu_status(inic_u8 token)
+{
+	inic_u32 i, cid;
+
+	for (i = 0; i < 200; i++) {
+		cid = r53_read(REG_H2M_MAILBOX_CID);
+		if ((cid & 0xffu) == token || ((cid >> 8) & 0xffu) == token ||
+		    ((cid >> 16) & 0xffu) == token || ((cid >> 24) & 0xffu) == token)
+			break;
+		wifi53_delay_us(100);
+	}
+	if (i == 200)
+		return -2; /* leave CID/STATUS as they are for inspection */
+	r53_write(REG_H2M_MAILBOX_STATUS, 0xffffffffu);
+	r53_write(REG_H2M_MAILBOX_CID, 0xffffffffu);
+	return 0;
+}
+
+/*
+ * Radio-on handshake. The vendor RT28xxPciAsicRadioOn sends MCU command 0x31
+ * (token 3, args 0x00/0x02) and waits for the acknowledge; mainline
+ * rt2800pci_enable_radio does SLEEP (token 2) then WAKEUP (token 3). The MCU
+ * firmware owns the RF power state of RT5390/5392, so without this the RF
+ * blocks stay in the state the firmware booted in. Failures are not fatal
+ * (mainline only logs them); wifi53_mcu_wake_status keeps the result.
+ */
+static void r53_mcu_wake(void)
+{
+	r53_write(REG_H2M_MAILBOX_STATUS, 0xffffffffu);
+	r53_write(REG_H2M_MAILBOX_CID, 0xffffffffu);
+	/* mainline rt2800pci_enable_radio: MCU_SLEEP then MCU_WAKEUP (0, 0). */
+	if (!r53_mcu_request(WIFI53_MCU_SLEEP, WIFI53_TOKEN_RADIO_OFF, 0xff, 0x02))
+		(void)r53_mcu_status(WIFI53_TOKEN_RADIO_OFF);
+	if (r53_mcu_request(WIFI53_MCU_WAKEUP, WIFI53_TOKEN_WAKEUP, 0x00, 0x00)) {
+		wifi53_mcu_wake_status = (inic_u32)-1;
+		return;
+	}
+	wifi53_mcu_wake_status = r53_mcu_status(WIFI53_TOKEN_WAKEUP) ? (inic_u32)-2 : 0;
 }
 
 int inic_wifi53_init(void)
@@ -434,6 +980,8 @@ int inic_wifi53_init(void)
 		return -3;
 	if (!wifi53_fw_loaded)
 		return -4;
+	if (wifi53_inited)
+		return 0;
 
 	status = r53_load_firmware();
 	if (status) {
@@ -446,6 +994,10 @@ int inic_wifi53_init(void)
 		wifi53_init_status = status;
 		return (int)status;
 	}
+
+	/* Rest of rt2800_init_registers() for RT5392 (generated table). */
+	rt5392_apply_mac_table(r53_read, r53_write);
+	rt5392_clear_tables(r53_read, r53_write);
 
 	r53_init_bbp();
 	r53_init_rfcsr();
@@ -471,6 +1023,8 @@ int inic_wifi53_init(void)
 	wifi53_delay_us(1000);
 	reg |= MAC_SYS_CTRL_ENABLE_TX | MAC_SYS_CTRL_ENABLE_RX;
 	r53_write(REG_MAC_SYS_CTRL, reg);
+	r53_dma_init();
+	r53_mcu_wake();
 
 	wifi53_inited = 1;
 	wifi53_init_status = status;
@@ -493,11 +1047,6 @@ static const struct wifi53_channel wifi53_channels[] = {
 	{5, 243, 2, 2}, {6, 243, 2, 7}, {7, 244, 2, 2}, {8, 244, 2, 7},
 	{9, 245, 2, 2}, {10, 245, 2, 7}, {11, 246, 2, 2}, {12, 246, 2, 7},
 	{13, 247, 2, 2}, {14, 248, 2, 4},
-};
-
-static const inic_u8 r59_non_bt[14] = {
-	0x8f, 0x8f, 0x8f, 0x8f, 0x8f, 0x8f, 0x8f,
-	0x8d, 0x8a, 0x88, 0x88, 0x87, 0x87, 0x86,
 };
 
 static inic_u32 r53_tx_pin_cfg(int channel, int tx_chains, int rx_chains)
@@ -533,7 +1082,7 @@ int inic_wifi53_set_channel(int channel)
 	inic_u16 nic0;
 	inic_u8 rfcsr, txpwr;
 	int tx_chains, rx_chains;
-	inic_u32 reg;
+	inic_u32 reg, lna_gain;
 
 	if (!wifi53_inited)
 		return -1;
@@ -548,6 +1097,13 @@ int inic_wifi53_set_channel(int channel)
 	if (!entry)
 		return -2;
 
+	/* Board band switch: route the antennas to the 2.4 GHz front end. */
+	inic_wifi_band_select(channel);
+
+	lna_gain = r53_eeprom_read16(E53_W_LNA) & 0xffu;
+	if (lna_gain > 0x20u)
+		lna_gain = 0x20u;
+
 	nic0 = r53_eeprom_read16(E53_W_NIC_CONF0);
 	rx_chains = nic0 & 0x0f;
 	tx_chains = (nic0 >> 4) & 0x0f;
@@ -556,48 +1112,79 @@ int inic_wifi53_set_channel(int channel)
 	if (tx_chains < 1 || tx_chains > 2)
 		tx_chains = 2;
 
-	/* RF53xx channel programming (HT20). */
+	/* Vendor RT5392 channel switch sequence (from the vendor log). */
+	r53_bbp_write(0x6d, 0x00);
 	r53_rfcsr_write(8, entry->n);
 	r53_rfcsr_write(9, entry->r);
-	rfcsr = r53_rfcsr_read(11);
-	rfcsr = (inic_u8)((rfcsr & ~0x03u) | (entry->mod & 0x03u));
-	r53_rfcsr_write(11, rfcsr);
-
-	txpwr = r53_eeprom_byte(E53_W_TXPOWER_BG1 + (unsigned int)(channel - 1));
-	txpwr &= 0x1fu;
-	if (txpwr > 0x27)
-		txpwr = 0x27;
+	r53_rfcsr_read(11);
+	r53_rfcsr_write(11, (inic_u8)(0x48u | (entry->mod & 0x03u)));
+	txpwr = wifi53_rf_txpower(r53_eeprom_byte(wifi53_txpower_offset(0, (unsigned int)channel)));
 	rfcsr = r53_rfcsr_read(49);
-	rfcsr = (inic_u8)((rfcsr & ~0x3fu) | (txpwr & 0x3fu));
+	rfcsr = (inic_u8)((rfcsr & ~0x3fu) | txpwr);
 	r53_rfcsr_write(49, rfcsr);
+	txpwr = wifi53_rf_txpower(r53_eeprom_byte(wifi53_txpower_offset(1, (unsigned int)channel)));
 	rfcsr = r53_rfcsr_read(50);
-	rfcsr = (inic_u8)((rfcsr & ~0x3fu) | (txpwr & 0x3fu));
+	rfcsr = (inic_u8)((rfcsr & ~0x3fu) | txpwr);
 	r53_rfcsr_write(50, rfcsr);
-
-	rfcsr = r53_rfcsr_read(1);
-	if (rx_chains >= 2)
-		rfcsr |= 0x10;
-	if (tx_chains >= 2)
-		rfcsr |= 0x20;
-	rfcsr |= 0x01u | 0x02u | 0x04u | 0x08u;
-	if (rx_chains >= 1)
-		rfcsr |= 0x04;
-	if (tx_chains >= 1)
-		rfcsr |= 0x08;
-	r53_rfcsr_write(1, rfcsr);
-
+	r53_rfcsr_read(1);
+	r53_rfcsr_write(1, 0x3f);
 	r53_freq_cal_mode1((inic_u8)(r53_eeprom_read16(E53_W_FREQ) & 0xff));
 
-	r53_rfcsr_write(59, r59_non_bt[channel - 1]);
+	r53_bbp_write(105, 0x1c);
+	r53_rfcsr_read(30);
+	r53_rfcsr_write(30, 0x10);
+	r53_rfcsr_read(30);
+	r53_rfcsr_write(30, 0x10);
+	r53_rfcsr_read(3);
+	r53_rfcsr_write(3, 0x88);
 
-	/* HT20 settings and BBP init. */
-	r53_bbp_write(82, 0x62);
+	r53_bbp_write(62, (inic_u8)(0x37u - lna_gain));
+	r53_bbp_write(63, (inic_u8)(0x37u - lna_gain));
+	r53_bbp_write(64, (inic_u8)(0x37u - lna_gain));
+	r53_bbp_write(86, 0x38);
 	r53_bbp_write(75, 0x46);
-	r53_bbp_write(83, 0x7a);
-	r53_bbp_write(84, 0x9a);
-	r53_bbp_write(105, 0x3c);
-	r53_bbp_write(4, (inic_u8)((r53_bbp_read(4) & ~0x18u) | 0x00u));
-	r53_bbp_write(3, (inic_u8)(r53_bbp_read(3) & ~0x20u));
+	r53_bbp_read(0x1b);
+	r53_bbp_write(0x1b, 0x00);
+	r53_bbp_write(0x42, 0x30);
+	r53_bbp_write(0x1b, 0x20);
+	r53_bbp_write(0x42, 0x30);
+	r53_bbp_write(0x42, 0x30);
+	r53_bbp_write(0x87, 0xf6);
+
+	r53_bbp_write(0x9e, 0x2c); r53_bbp_write(0x9f, 0x00);
+	r53_bbp_write(0x9e, 0x2d); r53_bbp_write(0x9f, 0x00);
+	r53_bbp_write(0x9e, 0x4a); r53_bbp_write(0x9f, 0x00);
+	r53_bbp_write(0x9e, 0x4b); r53_bbp_write(0x9f, 0x00);
+	r53_bbp_write(0x9e, 0x04); r53_bbp_write(0x9f, 0xff);
+	r53_bbp_write(0x9e, 0x03); r53_bbp_write(0x9f, 0xff);
+
+	r53_bbp_read(3);
+	r53_bbp_write(3, (inic_u8)(channel <= 6 ? 0x08 : 0x0c));
+	r53_bbp_read(4);
+	r53_bbp_write(4, 0x40);
+
+	/* Vendor final channel configuration. */
+	r53_bbp_read(3);
+	r53_bbp_write(3, 0x0c);
+	r53_bbp_write(0x3d, 0x01);
+	r53_bbp_read(0x57);
+	r53_bbp_write(0x57, 0x80);
+	r53_bbp_write(0x53, 0x9a);
+	r53_bbp_read(0x41);
+	r53_bbp_write(0x41, 0x2c);
+	r53_rfcsr_read(0x11);
+	r53_bbp_read(1);
+	r53_bbp_write(1, 0x50);
+	r53_bbp_read(1);
+	r53_bbp_write(1, 0x50);
+	r53_bbp_read(3);
+	r53_bbp_write(3, 0x0c);
+	r53_rfcsr_read(0x11);
+	r53_bbp_read(1);
+	r53_bbp_write(1, 0x50);
+	r53_bbp_read(1);
+	r53_bbp_write(1, 0x50);
+	wifi53_delay_us(1200);
 
 	/* Band selection and antenna pins. */
 	reg = r53_read(REG_TX_BAND_CFG);
@@ -606,17 +1193,11 @@ int inic_wifi53_set_channel(int channel)
 	r53_write(REG_TX_BAND_CFG, reg);
 	r53_write(REG_TX_PIN_CFG, r53_tx_pin_cfg(channel, tx_chains, rx_chains));
 
-	/* VCO calibration. */
-	rfcsr = r53_rfcsr_read(3);
-	rfcsr |= 0x80;
-	r53_rfcsr_write(3, rfcsr);
-	wifi53_delay_us(2000);
-
-	r53_bbp_write(62, 0x37 - 0x0e);
-	r53_bbp_write(63, 0x37 - 0x0e);
-	r53_bbp_write(64, 0x37 - 0x0e);
-	r53_bbp_write(66, 0x38 + 0x0e);
-	wifi53_delay_us(1200);
+	/* rt2800_config_txpower(): TX_PWR_CFG_0..4 from the EEPROM by-rate table. */
+	for (i = 0; i < 5; i++)
+		r53_write(0x1314u + i * 4u,
+			  wifi53_tx_pwr_cfg(r53_eeprom_read16(WIFI53_E_TXPOWER_BYRATE + 2u * i),
+					    r53_eeprom_read16(WIFI53_E_TXPOWER_BYRATE + 2u * i + 1u)));
 
 	reg = r53_read(REG_CH_IDLE_STA);
 	reg = r53_read(REG_CH_BUSY_STA);

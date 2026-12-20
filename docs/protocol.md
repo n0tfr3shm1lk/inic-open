@@ -220,14 +220,16 @@ struct inic_ap_sta_info { u8 mac[6]; u16 aid; u32 state; u32 rx_frames; u32 tx_f
 байти, тому MTU через цей канал близько 1000 байт.
 
 Порядок запуску: `EEPROM` (MAC) -> `WIFI_INIT` -> `AP_START`. `AP_START` сам
-викликає вибір каналу. Поки AP запущена, прошивка сама вичитує кільце RX, тож
-`WIFI_RX` більше не підходить для ручного читання кадрів.
+викликає вибір каналу. Канали 1..14 використовують radio1 (RT5392L, 2.4 ГГц),
+інші канали — radio0 (RT3883/RF3853, 5 ГГц). Поки AP запущена, прошивка сама
+вичитує кільце RX, тож `WIFI_RX` більше не підходить для ручного читання кадрів.
 
 ```sh
 inicctl wifi-init
-inicctl ap-start 6 mynet            # 2.4 ГГц, SSID "mynet"
-inicctl ap-start 36 mynet hidden 200  # 5 ГГц, прихований SSID, beacon кожні 200 TU
+inicctl ap-start 6 mynet            # 2.4 ГГц (radio1), SSID "mynet"
+inicctl ap-start 36 mynet hidden 200  # 5 ГГц (radio0), прихований SSID, 200 TU
 inicctl ap-status
+inicctl ap-data <hex_eth_frame>     # Ethernet-кадр у повітря через активний AP
 inicctl listen 10                   # кадри AP_DATA від станцій
 inicctl ap-stop
 ```
