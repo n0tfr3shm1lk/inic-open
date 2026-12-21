@@ -1184,6 +1184,28 @@ int inic_wifi53_set_channel(int channel)
 	r53_bbp_write(1, 0x50);
 	r53_bbp_read(1);
 	r53_bbp_write(1, 0x50);
+
+	/*
+	 * Vendor post-init calibration state observed at 2.4 GHz (channel 8).
+	 * These BBP registers keep the MCU/RF calibration values that mainline
+	 * relies on the MCU to set; the open firmware must program them itself.
+	 */
+	{
+		static const struct { inic_u8 reg; inic_u8 val; } bbp_fix[] = {
+			{ 4, 0x50 }, { 12, 0x07 }, { 13, 0x88 }, { 15, 0xf1 },
+			{ 32, 0x0b }, { 33, 0x02 }, { 34, 0x2d }, { 35, 0x00 },
+			{ 36, 0x1c }, { 38, 0x04 }, { 39, 0x00 }, { 40, 0x70 },
+			{ 41, 0x0f }, { 42, 0x04 }, { 43, 0x01 }, { 44, 0xcf },
+			{ 45, 0xb0 }, { 48, 0x40 }, { 50, 0x33 }, { 51, 0x00 },
+			{ 53, 0x92 }, { 57, 0x00 }, { 69, 0x0d }, { 70, 0x06 },
+			{ 73, 0x10 }, { 107, 0x00 }, { 108, 0x00 },
+			{ 133, 0xbe }, { 247, 0x61 },
+		};
+		unsigned int j;
+
+		for (j = 0; j < sizeof(bbp_fix) / sizeof(bbp_fix[0]); j++)
+			r53_bbp_write(bbp_fix[j].reg, bbp_fix[j].val);
+	}
 	wifi53_delay_us(1200);
 
 	/* Band selection and antenna pins. */
