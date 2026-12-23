@@ -28,6 +28,8 @@ int inic_wifi_beacon_set(const inic_u8 *frame, inic_u32 len,
 			 inic_u32 interval_tu, int band5);
 void inic_wifi_beacon_stop(void);
 int inic_wifi_get_mac(inic_u8 mac[6]);
+inic_u32 inic_wifi_tsf(void);
+inic_u32 inic_wifi_tbtt_us(void);
 
 /* Second radio: RT5392L on the RT3883 PCIe bus. */
 int inic_wifi53_set_eeprom(const inic_u8 *data, inic_u32 len);
@@ -41,6 +43,8 @@ int inic_wifi53_beacon_set(const inic_u8 *frame, inic_u32 len,
 			   inic_u32 interval_tu, int band5);
 void inic_wifi53_beacon_stop(void);
 int inic_wifi53_get_mac(inic_u8 mac[6]);
+inic_u32 inic_wifi53_tsf(void);
+inic_u32 inic_wifi53_tbtt_us(void);
 void inic_wifi53_get_info(struct inic_wifi_info *info);
 
 #endif

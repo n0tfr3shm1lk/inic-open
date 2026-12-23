@@ -45,6 +45,8 @@
 #define REG_RX_CRX_IDX      0x0298u
 #define REG_RX_DRX_IDX      0x029cu
 #define REG_TX_STA_FIFO     0x1718u
+#define REG_TSF_TIMER_DW0   0x111cu
+#define REG_TBTT_TIMER      0x1124u
 
 /* MAC_SYS_CTRL fields. */
 #define MAC_SYS_CTRL_RESET_CSR  0x00000001u
@@ -170,6 +172,22 @@ inic_u32 inic_wifi_reg_read(inic_u32 off)
 void inic_wifi_reg_write(inic_u32 off, inic_u32 val)
 {
 	*(volatile inic_u32 *)UNCACHED(INIC_WIFI_MAC_BASE + off) = val;
+}
+
+/* Low 32 bits of the MAC TSF timer in microseconds. */
+inic_u32 inic_wifi_tsf(void)
+{
+	if (!wifi_inited)
+		return 0;
+	return inic_wifi_reg_read(REG_TSF_TIMER_DW0);
+}
+
+/* Time left until the next TBTT, in microseconds (units are 1/16 TU). */
+inic_u32 inic_wifi_tbtt_us(void)
+{
+	if (!wifi_inited)
+		return 0;
+	return inic_wifi_reg_read(REG_TBTT_TIMER) * 64u;
 }
 
 inic_u8 inic_wifi_eeprom_read8(inic_u32 off)
@@ -519,10 +537,10 @@ static void wifi_config_filter_allmulti(void)
 	SETF(reg, RX_FILTER_CFG_DROP_ACK, 1);
 	SETF(reg, RX_FILTER_CFG_DROP_CTS, 1);
 	SETF(reg, RX_FILTER_CFG_DROP_RTS, 1);
-	SETF(reg, RX_FILTER_CFG_DROP_PSPOLL, 1);
+	SETF(reg, RX_FILTER_CFG_DROP_PSPOLL, 0);
 	SETF(reg, RX_FILTER_CFG_DROP_BA, 0);
 	SETF(reg, RX_FILTER_CFG_DROP_BAR, 1);
-	SETF(reg, RX_FILTER_CFG_DROP_CNTL, 1);
+	SETF(reg, RX_FILTER_CFG_DROP_CNTL, 0);
 	inic_wifi_reg_write(RT_R_RX_FILTER_CFG, reg);
 }
 

@@ -20,14 +20,15 @@ int main(void)
 	for (ch = 1; ch <= 14; ch++)
 		CHECK(wifi53_txpower_offset(0, ch) >= 2 * WIFI53_E_TXPOWER_BG1);
 
-	/* RFCSR49/50: low 6 bits, limited to 0x27. */
-	CHECK(wifi53_rf_txpower(0x00) == 0x00);
-	CHECK(wifi53_rf_txpower(0x1b) == 0x1b);
+	/* RFCSR49/50: low 6 bits plus one, limited to 0x27. */
+	CHECK(wifi53_rf_txpower(0x00) == 0x01);
+	CHECK(wifi53_rf_txpower(0x1b) == 0x1c);
+	CHECK(wifi53_rf_txpower(0x26) == 0x27);
 	CHECK(wifi53_rf_txpower(0x27) == 0x27);
 	CHECK(wifi53_rf_txpower(0x28) == 0x27);
 	CHECK(wifi53_rf_txpower(0x3f) == 0x27);
 	CHECK(wifi53_rf_txpower(0xff) == 0x27); /* unprogrammed EEPROM */
-	CHECK(wifi53_rf_txpower(0x40) == 0x00); /* only 6 bits are used */
+	CHECK(wifi53_rf_txpower(0x40) == 0x01); /* only 6 bits are used */
 
 	/* TX_PWR_CFG: first word -> RATE0..3, second word -> RATE4..7, each <= 0xc. */
 	CHECK(wifi53_tx_pwr_cfg(0x7654, 0x0000) == 0x00007654);

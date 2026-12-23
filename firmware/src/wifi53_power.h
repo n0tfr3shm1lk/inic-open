@@ -28,7 +28,7 @@ static inline unsigned int wifi53_txpower_offset(int bg2, unsigned int channel)
 	       (channel - 1u);
 }
 
-/* RFCSR49/50 TX field: the 6-bit EEPROM value limited to 0x27. */
+/* RFCSR49/50 TX field: the 6-bit EEPROM value plus one, limited to 0x27. */
 static inline inic_u8 wifi53_rf_txpower(inic_u8 eeprom_byte)
 {
 	inic_u8 v = (eeprom_byte & 0x3fu) + 1u;

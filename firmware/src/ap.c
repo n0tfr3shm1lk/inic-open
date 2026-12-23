@@ -11,6 +11,7 @@
 
 /* Frame control: byte 0 = version(2) | type(2) | subtype(4). */
 #define FC_TYPE_MGMT 0
+#define FC_TYPE_CTRL 1
 #define FC_TYPE_DATA 2
 
 #define ST_ASSOC_REQ    0
@@ -23,6 +24,7 @@
 #define ST_DISASSOC     10
 #define ST_AUTH         11
 #define ST_DEAUTH       12
+#define ST_PSPOLL       10
 
 #define MGMT_HDR_LEN 24u
 #define LLC_SNAP_LEN 8u
@@ -36,9 +38,14 @@
 
 #define CAP_ESS 0x0001u
 
+#define REASON_INACTIVITY 4u
 #define REASON_LEAVING 3u
 
 #define STA_F_OFDM 0x01u /* station supports 12 Mbit/s OFDM */
+#define STA_F_PS   0x02u /* station is in 802.11 power save */
+
+#define FC_FLAG_PM       0x10u /* power management bit in FC byte 1 */
+#define FC_FLAG_MOREDATA 0x20u /* more data bit in FC byte 1 */
 
 /* Rates in units of 500 kbit/s; bit 7 marks a basic rate. */
 static const inic_u8 rates_bg[] = { 0x82, 0x84, 0x8b, 0x96,
@@ -50,6 +57,7 @@ static const inic_u8 rates_a[] = { 0x8c, 0x12, 0x98, 0x24,
 static const inic_u8 bcast_addr[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 
 static inic_u8 tx_scratch[INIC_AP_FRAME_MAX];
+static inic_u8 beacon_scratch[INIC_AP_FRAME_MAX];
 static inic_u8 eth_scratch[INIC_AP_DATA_MAX];
 
 static int is_group(const inic_u8 *a)
@@ -176,6 +184,8 @@ inic_u32 inic_ap_build_beacon(const struct inic_ap *ap, inic_u8 *buf,
 {
 	inic_u8 *p;
 	inic_u8 tmp[4];
+	inic_u8 tim[6];
+	inic_u32 i, tim_len = 1;
 
 	if (max < 128)
 		return 0;
@@ -201,11 +211,30 @@ inic_u32 inic_ap_build_beacon(const struct inic_ap *ap, inic_u8 *buf,
 		p = put_ie(p, EID_DS_PARAM, tmp, 1);
 	}
 	if (!probe_resp) {
-		tmp[0] = 0; /* DTIM count */
-		tmp[1] = 1; /* DTIM period */
-		tmp[2] = 0; /* bitmap control */
-		tmp[3] = 0; /* empty partial virtual bitmap */
-		p = put_ie(p, EID_TIM, tmp, 4);
+		/*
+		 * TIM: AID n is bit n in the partial virtual bitmap. AID 1 is
+		 * byte 0 bit 1; the first bitmap byte is always present.
+		 */
+		inic_memset(tim, 0, sizeof(tim));
+		tim[0] = 0; /* DTIM count: every beacon is a DTIM */
+		tim[1] = 1; /* DTIM period */
+		/* Bitmap control: offset 0, bit 0 = group traffic buffered. */
+		tim[2] = ap->group_count ? 1 : 0;
+		for (i = 0; i < INIC_AP_MAX_STA; i++) {
+			inic_u32 aid, byte, bit;
+
+			if (!ap->sta[i].ps_count)
+				continue;
+			aid = i + 1;
+			byte = aid >> 3;
+			bit = aid & 7;
+			if (byte >= 3)
+				continue;
+			tim[3 + byte] |= (inic_u8)(1u << bit);
+			if (byte + 1 > tim_len)
+				tim_len = byte + 1;
+		}
+		p = put_ie(p, EID_TIM, tim, (inic_u8)(3 + tim_len));
 	}
 	if (!ap->band5) {
 		tmp[0] = 0; /* no non-ERP stations, no protection */
@@ -214,6 +243,18 @@ inic_u32 inic_ap_build_beacon(const struct inic_ap *ap, inic_u8 *buf,
 			   sizeof(rates_bg_ext));
 	}
 	return (inic_u32)(p - buf);
+}
+
+static void ap_refresh_beacon(struct inic_ap *ap)
+{
+	inic_u32 n;
+
+	if (!ap->running || !ap->ops.beacon_set)
+		return;
+	n = inic_ap_build_beacon(ap, beacon_scratch, sizeof(beacon_scratch), 0,
+				 (const inic_u8 *)0);
+	if (n)
+		ap->ops.beacon_set(beacon_scratch, n, ap->beacon_int, ap->band5);
 }
 
 static int ap_send_mgmt(struct inic_ap *ap, inic_u32 len, inic_u32 flags)
@@ -295,7 +336,7 @@ static struct inic_ap_sta *sta_alloc(struct inic_ap *ap, const inic_u8 *mac)
 			break;
 		}
 		if (ap->sta[i].state == INIC_AP_STA_AUTH &&
-		    (!victim || ap->sta[i].last < victim->last))
+		    (!victim || ap->sta[i].last_us < victim->last_us))
 			victim = &ap->sta[i];
 	}
 	if (!victim)
@@ -366,7 +407,10 @@ static void rx_auth(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
 	}
 	s->state = INIC_AP_STA_AUTH; /* a new auth also drops an old assoc */
 	s->flags = 0;
-	s->last = ap->clock;
+	s->ps_count = 0;
+	s->ps_head = 0;
+	s->last_us = ap->now_us;
+	ap_refresh_beacon(ap);
 	send_auth(ap, sa, 0, 2, IEEE80211_STATUS_SUCCESS);
 }
 
@@ -399,7 +443,10 @@ static void rx_assoc_req(struct inic_ap *ap, const inic_u8 *f, inic_u32 len,
 	}
 	s->state = INIC_AP_STA_ASSOC;
 	s->flags = flags;
-	s->last = ap->clock;
+	s->ps_count = 0;
+	s->ps_head = 0;
+	s->last_us = ap->now_us;
+	ap_refresh_beacon(ap);
 	send_assoc_resp(ap, sa, reassoc, IEEE80211_STATUS_SUCCESS,
 			sta_aid(ap, s));
 }
@@ -433,17 +480,126 @@ static void rx_mgmt(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
 		break;
 	case ST_DEAUTH:
 		s = sta_find(ap, f + 10);
-		if (s)
+		if (s) {
 			inic_memset(s, 0, sizeof(*s));
+			ap_refresh_beacon(ap);
+		}
 		break;
 	case ST_DISASSOC:
 		s = sta_find(ap, f + 10);
-		if (s && s->state == INIC_AP_STA_ASSOC)
+		if (s && s->state == INIC_AP_STA_ASSOC) {
 			s->state = INIC_AP_STA_AUTH;
+			s->flags &= (inic_u8)~STA_F_PS;
+			s->ps_count = 0;
+			s->ps_head = 0;
+			ap_refresh_beacon(ap);
+		}
 		break;
 	default:
 		break;
 	}
+}
+
+/* ---- power save queue ------------------------------------------------ */
+
+static int sta_ps_push(struct inic_ap_sta *s, const inic_u8 *frame,
+		       inic_u32 len, inic_u32 rate, inic_u32 flags)
+{
+	struct inic_ap_ps_frame *q;
+
+	if (len > INIC_AP_FRAME_MAX || s->ps_count >= INIC_AP_PS_DEPTH)
+		return -1;
+	q = &s->ps[(s->ps_head + s->ps_count) % INIC_AP_PS_DEPTH];
+	q->len = len;
+	q->rate = rate;
+	q->flags = flags;
+	inic_memcpy(q->data, frame, len);
+	s->ps_count++;
+	return 0;
+}
+
+/* Send the oldest buffered frame; set More Data when more remain. */
+static int sta_ps_send_one(struct inic_ap *ap, struct inic_ap_sta *s)
+{
+	struct inic_ap_ps_frame *q;
+	int rc;
+
+	if (!s->ps_count)
+		return 0;
+	q = &s->ps[s->ps_head];
+	if (s->ps_count > 1)
+		q->data[1] |= FC_FLAG_MOREDATA;
+	else
+		q->data[1] &= (inic_u8)~FC_FLAG_MOREDATA;
+	rc = ap->ops.tx ? ap->ops.tx(q->data, q->len, q->rate, q->flags) : -4;
+	s->ps_head = (inic_u8)((s->ps_head + 1) % INIC_AP_PS_DEPTH);
+	s->ps_count--;
+	if (rc) {
+		ap->dropped++;
+		return -4;
+	}
+	ap->tx_data++;
+	s->tx_frames++;
+	return 0;
+}
+
+static void sta_ps_flush(struct inic_ap *ap, struct inic_ap_sta *s)
+{
+	while (s->ps_count)
+		sta_ps_send_one(ap, s);
+}
+
+/* ---- group (broadcast/multicast) queue for DTIM ---------------------- */
+
+static int sta_any_ps(const struct inic_ap *ap)
+{
+	inic_u32 i;
+
+	for (i = 0; i < INIC_AP_MAX_STA; i++)
+		if (ap->sta[i].state == INIC_AP_STA_ASSOC &&
+		    (ap->sta[i].flags & STA_F_PS))
+			return 1;
+	return 0;
+}
+
+static int group_push(struct inic_ap *ap, const inic_u8 *frame, inic_u32 len,
+		      inic_u32 rate, inic_u32 flags)
+{
+	struct inic_ap_ps_frame *q;
+
+	if (len > INIC_AP_FRAME_MAX || ap->group_count >= INIC_AP_GROUP_DEPTH)
+		return -1;
+	q = &ap->group[(ap->group_head + ap->group_count) % INIC_AP_GROUP_DEPTH];
+	q->len = len;
+	q->rate = rate;
+	q->flags = flags;
+	inic_memcpy(q->data, frame, len);
+	ap->group_count++;
+	return 0;
+}
+
+static void group_send_one(struct inic_ap *ap)
+{
+	struct inic_ap_ps_frame *q;
+	int rc;
+
+	if (!ap->group_count)
+		return;
+	q = &ap->group[ap->group_head];
+	rc = ap->ops.tx ? ap->ops.tx(q->data, q->len, q->rate, q->flags) : -4;
+	ap->group_head = (inic_u8)((ap->group_head + 1) % INIC_AP_GROUP_DEPTH);
+	ap->group_count--;
+	if (rc) {
+		ap->dropped++;
+		return;
+	}
+	ap->tx_data++;
+}
+
+static void group_flush(struct inic_ap *ap)
+{
+	while (ap->group_count)
+		group_send_one(ap);
 }
 
 /* ---- data frames ----------------------------------------------------- */
@@ -500,6 +656,23 @@ int inic_ap_tx_eth(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
 		rate = mgmt_rate(ap);
 		flags = 0;
 	}
+	if (s && (s->flags & STA_F_PS)) {
+		if (sta_ps_push(s, b, total, rate, flags)) {
+			ap->dropped++;
+			return -4;
+		}
+		ap_refresh_beacon(ap);
+		return 0;
+	}
+	if (!s && sta_any_ps(ap)) {
+		/* Group traffic waits for the next DTIM while a STA sleeps. */
+		if (group_push(ap, b, total, rate, flags)) {
+			ap->dropped++;
+			return -4;
+		}
+		ap_refresh_beacon(ap);
+		return 0;
+	}
 	rc = ap->ops.tx ? ap->ops.tx(b, total, rate, flags) : -4;
 	if (rc) {
 		ap->dropped++;
@@ -533,8 +706,22 @@ static void rx_data(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
 		ap->dropped++;
 		return;
 	}
-	s->last = ap->clock;
+	s->last_us = ap->now_us;
 	s->rx_frames++;
+	{
+		int was_ps = (s->flags & STA_F_PS) != 0;
+
+		if (flags & FC_FLAG_PM)
+			s->flags |= STA_F_PS;
+		else
+			s->flags &= (inic_u8)~STA_F_PS;
+		if (was_ps && !(s->flags & STA_F_PS)) {
+			sta_ps_flush(ap, s);
+			if (!sta_any_ps(ap))
+				group_flush(ap);
+			ap_refresh_beacon(ap);
+		}
+	}
 	if (sub & 0x04)
 		return; /* null/poll frames carry no data */
 	if (flags & 0x40) {
@@ -587,18 +774,35 @@ static void rx_data(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
 		ap->ops.to_host(eth_scratch, elen);
 }
 
+static void rx_pspoll(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
+{
+	const inic_u8 *ta = f + 10;
+	struct inic_ap_sta *s;
+
+	if (len < 16)
+		return;
+	if (!mac_eq(f + 4, ap->mac) || is_group(ta))
+		return;
+	s = sta_find(ap, ta);
+	if (!s || s->state != INIC_AP_STA_ASSOC || !s->ps_count)
+		return;
+	sta_ps_send_one(ap, s);
+	ap_refresh_beacon(ap);
+}
+
 void inic_ap_rx(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
 {
 	inic_u8 type;
 
 	if (!ap->running || len < 10 || (f[0] & 0x03))
 		return;
-	ap->clock++;
 	type = (inic_u8)((f[0] >> 2) & 0x03);
 	if (type == FC_TYPE_MGMT)
 		rx_mgmt(ap, f, len);
 	else if (type == FC_TYPE_DATA)
 		rx_data(ap, f, len);
+	else if (type == FC_TYPE_CTRL && (f[0] >> 4) == ST_PSPOLL)
+		rx_pspoll(ap, f, len);
 }
 
 /* ---- control ----------------------------------------------------------- */
@@ -621,7 +825,45 @@ void inic_ap_stop(struct inic_ap *ap)
 	if (ap->ops.beacon_stop)
 		ap->ops.beacon_stop();
 	ap->running = 0;
+	ap->group_head = 0;
+	ap->group_count = 0;
 	inic_memset(ap->sta, 0, sizeof(ap->sta));
+}
+
+void inic_ap_tick(struct inic_ap *ap, inic_u32 now_us)
+{
+	inic_u32 i;
+	int changed = 0;
+
+	if (!ap->running)
+		return;
+	ap->now_us = now_us;
+
+	/* Inactivity timeouts. */
+	for (i = 0; i < INIC_AP_MAX_STA; i++) {
+		struct inic_ap_sta *s = &ap->sta[i];
+
+		if (!s->state)
+			continue;
+		if ((inic_u32)(now_us - s->last_us) > INIC_AP_STA_TIMEOUT_US) {
+			if (s->state == INIC_AP_STA_ASSOC)
+				send_deauth(ap, s->mac, REASON_INACTIVITY);
+			inic_memset(s, 0, sizeof(*s));
+			changed = 1;
+		}
+	}
+	if (changed)
+		ap_refresh_beacon(ap);
+}
+
+void inic_ap_dtim(struct inic_ap *ap)
+{
+	if (!ap->running)
+		return;
+	if (!ap->group_count)
+		return;
+	group_flush(ap);
+	ap_refresh_beacon(ap);
 }
 
 int inic_ap_start(struct inic_ap *ap, inic_u32 channel, inic_u32 beacon_int,
@@ -644,6 +886,8 @@ int inic_ap_start(struct inic_ap *ap, inic_u32 channel, inic_u32 beacon_int,
 		return -3;
 
 	inic_memset(ap->sta, 0, sizeof(ap->sta));
+	ap->group_head = 0;
+	ap->group_count = 0;
 	inic_memset(ap->ssid, 0, sizeof(ap->ssid));
 	inic_memcpy(ap->ssid, ssid, ssid_len);
 	ap->ssid_len = (inic_u8)ssid_len;
@@ -652,10 +896,10 @@ int inic_ap_start(struct inic_ap *ap, inic_u32 channel, inic_u32 beacon_int,
 	ap->band5 = channel > 14;
 	ap->beacon_int = beacon_int;
 
-	n = inic_ap_build_beacon(ap, tx_scratch, sizeof(tx_scratch), 0,
+	n = inic_ap_build_beacon(ap, beacon_scratch, sizeof(beacon_scratch), 0,
 				 (const inic_u8 *)0);
 	if (!n || !ap->ops.beacon_set ||
-	    ap->ops.beacon_set(tx_scratch, n, beacon_int, ap->band5))
+	    ap->ops.beacon_set(beacon_scratch, n, beacon_int, ap->band5))
 		return -4;
 
 	ap->running = 1;

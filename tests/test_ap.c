@@ -184,6 +184,29 @@ static void join(const unsigned char *sa)
 	ntx = 0;
 }
 
+static void send_null_pm(const unsigned char *sa, int pm)
+{
+	unsigned char f[32];
+	unsigned int n = mk_mgmt(f, 4, AP_MAC, sa, AP_MAC);
+
+	f[0] = 0x48; /* data, null function */
+	f[1] = (unsigned char)(0x01 | (pm ? 0x10 : 0));
+	inic_ap_rx(&ap, f, n);
+}
+
+static void send_pspoll(const unsigned char *sa, unsigned int aid)
+{
+	unsigned char f[20];
+
+	memset(f, 0, sizeof(f));
+	f[0] = 0xa4; /* control, PS-Poll */
+	f[2] = (unsigned char)(aid | 0xc000); /* AID with the two high bits set */
+	f[3] = (unsigned char)((aid | 0xc000) >> 8);
+	memcpy(f + 4, AP_MAC, 6);
+	memcpy(f + 10, sa, 6);
+	inic_ap_rx(&ap, f, 16);
+}
+
 static void send_data(const unsigned char *sa, const unsigned char *da, unsigned char sub,
 		      unsigned char flags, const void *pl, unsigned int pllen,
 		      unsigned int ethertype)
@@ -551,6 +574,210 @@ static void test_disconnect_and_table(void)
 		CHECK(memcmp(ap.sta[i].mac, mac, 6) != 0 || !ap.sta[i].state);
 }
 
+static void test_power_save(void)
+{
+	unsigned char eth[64], bcn[256];
+	unsigned char l = 0;
+	const unsigned char *ie;
+	unsigned int n;
+
+	start_ap(6, 0);
+	join(STA_A);
+
+	memcpy(eth, STA_A, 6);
+	memcpy(eth + 6, STA_B, 6);
+	eth[12] = 0x08;
+	eth[13] = 0x00;
+	memset(eth + 14, 0x55, 20);
+
+	/* STA enters PS with a null data frame (PM=1). */
+	ntx = 0;
+	send_null_pm(STA_A, 1);
+	CHECK(ap.sta[0].flags & 0x02);
+
+	/* Unicast is buffered, not sent; TIM bit for AID 1 appears. */
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == 0);
+	CHECK(ntx == 0 && ap.sta[0].ps_count == 1);
+	n = inic_ap_build_beacon(&ap, bcn, sizeof(bcn), 0, NULL);
+	CHECK(n > 0);
+	ie = find_ie(bcn + 36, n - 36, 5, &l);
+	CHECK(ie && l == 4 && (ie[3] & 0x02));
+	/* The installed beacon template was refreshed with the same TIM. */
+	ie = find_ie(beacon + 36, beacon_len - 36, 5, &l);
+	CHECK(ie && l == 4 && (ie[3] & 0x02));
+
+	/* A second frame is queued; More Data is set on the first response. */
+	eth[14] = 0x66;
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == 0);
+	CHECK(ntx == 0 && ap.sta[0].ps_count == 2);
+	n = inic_ap_build_beacon(&ap, bcn, sizeof(bcn), 0, NULL);
+	ie = find_ie(bcn + 36, n - 36, 5, &l);
+	CHECK(ie && l == 4 && (ie[3] & 0x02));
+
+	/* Broadcast is buffered until DTIM while a STA sleeps. */
+	memcpy(eth, BCAST, 6);
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == 0);
+	CHECK(ntx == 0 && ap.group_count == 1);
+	n = inic_ap_build_beacon(&ap, bcn, sizeof(bcn), 0, NULL);
+	ie = find_ie(bcn + 36, n - 36, 5, &l);
+	CHECK(ie && l == 4 && (ie[2] & 0x01));
+	ntx = 0;
+
+	/* PS-Poll sends one buffered frame with More Data; second poll the rest. */
+	send_pspoll(STA_A, 1);
+	CHECK(ntx == 1 && ap.sta[0].ps_count == 1);
+	CHECK(txq[0].f[1] & 0x20);
+	CHECK(memcmp(txq[0].f + 4, STA_A, 6) == 0);
+	CHECK(txq[0].f[32] == 0x55);
+	send_pspoll(STA_A, 1);
+	CHECK(ntx == 2 && ap.sta[0].ps_count == 0);
+	CHECK(!(txq[1].f[1] & 0x20));
+	CHECK(txq[1].f[32] == 0x66);
+	CHECK(ap.sta[0].tx_frames == 2);
+	n = inic_ap_build_beacon(&ap, bcn, sizeof(bcn), 0, NULL);
+	ie = find_ie(bcn + 36, n - 36, 5, &l);
+	CHECK(ie && l == 4 && ie[3] == 0);
+
+	/* PM=0 flushes the station queue and, with nobody sleeping, group frames. */
+	ntx = 0;
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == 0); /* broadcast */
+	CHECK(ntx == 0 && ap.group_count == 2);
+	memcpy(eth, STA_A, 6);
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == 0);
+	CHECK(ntx == 0 && ap.sta[0].ps_count == 1);
+	send_null_pm(STA_A, 0);
+	CHECK(ntx == 3 && ap.sta[0].ps_count == 0 && ap.group_count == 0);
+	CHECK(memcmp(txq[0].f + 4, STA_A, 6) == 0 && txq[0].f[32] == 0x66);
+	CHECK(memcmp(txq[1].f + 4, BCAST, 6) == 0);
+	CHECK(memcmp(txq[2].f + 4, BCAST, 6) == 0);
+	CHECK(!(ap.sta[0].flags & 0x02));
+
+	/* A PS-Poll for an unknown station or a broadcast TA is ignored. */
+	ntx = 0;
+	send_pspoll(STA_B, 2);
+	send_pspoll(BCAST, 1);
+	CHECK(ntx == 0);
+
+	/* Deauth drops buffered frames and clears the TIM bit. */
+	send_null_pm(STA_A, 1);
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == 0);
+	CHECK(ap.sta[0].ps_count == 1);
+	{
+		unsigned char f[32];
+		unsigned int fn = mk_mgmt(f, 12, AP_MAC, STA_A, AP_MAC);
+
+		f[fn++] = 3;
+		f[fn++] = 0;
+		inic_ap_rx(&ap, f, fn);
+	}
+	CHECK(ap.sta[0].state == 0 && ap.sta[0].ps_count == 0);
+	n = inic_ap_build_beacon(&ap, bcn, sizeof(bcn), 0, NULL);
+	ie = find_ie(bcn + 36, n - 36, 5, &l);
+	CHECK(ie && l == 4 && ie[3] == 0);
+}
+
+static void test_dtim_group(void)
+{
+	unsigned char eth[64], bcn[256];
+	unsigned char l = 0;
+	const unsigned char *ie;
+	unsigned int n, i;
+
+	start_ap(6, 0);
+	inic_ap_tick(&ap, 10000);
+	join(STA_A);
+
+	memcpy(eth, BCAST, 6);
+	memcpy(eth + 6, STA_A, 6);
+	eth[12] = 0x08;
+	eth[13] = 0x00;
+	memset(eth + 14, 0x99, 20);
+
+	/* With no sleeping station broadcast goes out at once. */
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == 0);
+	CHECK(ntx == 1 && ap.group_count == 0);
+
+	/* With a sleeping station it waits for the next DTIM. */
+	ntx = 0;
+	send_null_pm(STA_A, 1);
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == 0);
+	CHECK(ntx == 0 && ap.group_count == 1);
+	n = inic_ap_build_beacon(&ap, bcn, sizeof(bcn), 0, NULL);
+	ie = find_ie(bcn + 36, n - 36, 5, &l);
+	CHECK(ie && l == 4 && ie[0] == 0 && ie[1] == 1 && (ie[2] & 0x01));
+	/* The installed beacon template carries the same group bit. */
+	ie = find_ie(beacon + 36, beacon_len - 36, 5, &l);
+	CHECK(ie && l == 4 && (ie[2] & 0x01));
+
+	/* Tick alone does not flush; the DTIM event does. */
+	inic_ap_tick(&ap, 112399);
+	CHECK(ntx == 0 && ap.group_count == 1);
+	inic_ap_dtim(&ap);
+	CHECK(ntx == 1 && ap.group_count == 0);
+	CHECK(memcmp(txq[0].f + 4, BCAST, 6) == 0 && txq[0].flags == 0);
+	CHECK(txq[0].rate == INIC_AP_TX_RATE_CCK_1M && txq[0].f[32] == 0x99);
+	ie = find_ie(beacon + 36, beacon_len - 36, 5, &l);
+	CHECK(ie && l == 4 && !(ie[2] & 0x01));
+	ntx = 0;
+	inic_ap_dtim(&ap); /* empty queue: nothing is sent */
+	CHECK(ntx == 0);
+
+	/* The queue holds INIC_AP_GROUP_DEPTH frames; extra frames are dropped. */
+	for (i = 0; i < INIC_AP_GROUP_DEPTH; i++)
+		CHECK(inic_ap_tx_eth(&ap, eth, 34) == 0);
+	CHECK(ap.group_count == INIC_AP_GROUP_DEPTH && ntx == 0);
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == -4 && ap.dropped >= 1);
+	inic_ap_dtim(&ap);
+	CHECK(ntx == INIC_AP_GROUP_DEPTH && ap.group_count == 0);
+
+	/* Stop drops pending group frames. */
+	ntx = 0;
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == 0);
+	inic_ap_stop(&ap);
+	CHECK(ap.group_count == 0);
+}
+
+static void test_timeout(void)
+{
+	unsigned char bcn[256], pl[4] = { 1, 2, 3, 4 };
+	unsigned char l = 0;
+	const unsigned char *ie;
+	unsigned int n;
+
+	start_ap(6, 0);
+	inic_ap_tick(&ap, 1000000);
+	join(STA_A);
+	CHECK(ap.sta[0].state == INIC_AP_STA_ASSOC);
+
+	/* At exactly the timeout the station is still there. */
+	inic_ap_tick(&ap, 1000000 + INIC_AP_STA_TIMEOUT_US);
+	CHECK(ap.sta[0].state == INIC_AP_STA_ASSOC);
+
+	/* Traffic keeps the station alive. */
+	send_data(STA_A, STA_B, 0, 0x01, pl, 4, 0x0800);
+	inic_ap_tick(&ap, 1000000 + INIC_AP_STA_TIMEOUT_US + 500000);
+	CHECK(ap.sta[0].state == INIC_AP_STA_ASSOC);
+
+	/* After the timeout the station is dropped and gets a deauth. */
+	ntx = 0;
+	inic_ap_tick(&ap, 1000000 + INIC_AP_STA_TIMEOUT_US + 500000 +
+		      INIC_AP_STA_TIMEOUT_US + 1);
+	CHECK(ap.sta[0].state == 0 && ap.running);
+	CHECK(ntx == 1 && txq[0].f[0] == 0xc0 &&
+	      memcmp(txq[0].f + 4, STA_A, 6) == 0 && le16(txq[0].f + 24) == 4);
+	n = inic_ap_build_beacon(&ap, bcn, sizeof(bcn), 0, NULL);
+	ie = find_ie(bcn + 36, n - 36, 5, &l);
+	CHECK(ie && l == 4 && ie[3] == 0 && !(ie[2] & 0x01));
+
+	/* An authenticated station that never associates is removed quietly. */
+	send_auth(STA_B, 0, 1);
+	CHECK(ap.sta[0].state == INIC_AP_STA_AUTH &&
+	      memcmp(ap.sta[0].mac, STA_B, 6) == 0);
+	ntx = 0;
+	inic_ap_tick(&ap, 601500001 + INIC_AP_STA_TIMEOUT_US + 1);
+	CHECK(ap.sta[0].state == 0 && ntx == 0);
+}
+
 static unsigned int rd32(const unsigned char *p)
 {
 	return le16(p) | (le16(p + 2) << 16);
@@ -636,6 +863,9 @@ int main(void)
 	test_relay();
 	test_disconnect_and_table();
 	test_status_layout();
+	test_power_save();
+	test_dtim_group();
+	test_timeout();
 	test_stop();
 	test_fuzz();
 	printf("test_ap: ok\n");

@@ -28,11 +28,14 @@ EasyBox 904 xDSL) і нового драйвера для неї.
   `firmware/src/main.c`).
 
 - мінімальна 802.11 точка доступу (`firmware/src/ap.c`): beacon, probe,
-  open-автентифікація, асоціація, міст 802.11 <-> Ethernet, повідомлення
+  open-автентифікація, асоціація, міст 802.11 <-> Ethernet, power-save
+  буферизація (TIM, відповідь на PS-Poll), DTIM-буферизація group-трафіку,
+  таймаути неактивних станцій, повідомлення
   `AP_START`/`AP_STOP`/`AP_STATUS`/`AP_DATA` і команди `inicctl ap-*`.
-  Дивіться `docs/protocol.md`, розділ «Точка доступу». Шифрування (WPA2),
-  HT і power save поки що немає. Логіку перевіряють host-тести
-  (`make test`), але на залізі цей шар ще **не** запускався.
+  Дивіться `docs/protocol.md`, розділ «Точка доступу». Шифрування (WPA2)
+  і HT поки що немає. На EasyBox перевірено AP на 5 ГГц: відкрита
+  асоціація, дані в обидва боки, клієнт із увімкненим 802.11 power save
+  та доставка broadcast через DTIM.
 
 ## Структура
 
@@ -136,6 +139,6 @@ $CC -static -O2 -o inic_boot tools/inic_boot.c
 
 ## Далі
 
-1. Перевірка AP на залізі, потім WPA2-PSK, HT, power save, таймаути станцій;
-   сканування та режим станції; драйвер Wi‑Fi на боці хоста.
-2. Інтеграція в стандартний OpenWrt (`/etc/config/wireless`, netifd, LuCI).
+1. WPA2-PSK, HT; сканування та режим станції; драйвер Wi‑Fi на боці хоста.
+2. Перевірка AP (power save, DTIM, таймаути) на 2.4 ГГц (RT5392L) на залізі.
+3. Інтеграція в стандартний OpenWrt (`/etc/config/wireless`, netifd, LuCI).

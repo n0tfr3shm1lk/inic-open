@@ -27,6 +27,7 @@
 #define REG_MAC_BSSID_DW1   0x1014u
 #define REG_MAC_STATUS_CFG  0x1200u
 #define REG_HOST_CMD_CSR    0x0404u
+#define REG_RX_FILTER_CFG   0x1400u
 #define REG_H2M_MAILBOX_CSR 0x7010u
 #define REG_H2M_MAILBOX_CID 0x7014u
 #define REG_H2M_MAILBOX_STATUS 0x701cu
@@ -54,6 +55,8 @@
 #define REG_BCN_OFFSET1     0x0430u
 #define REG_BCN_TIME_CFG    0x1114u
 #define REG_TBTT_SYNC_CFG   0x1118u
+#define REG_TSF_TIMER_DW0   0x111cu
+#define REG_TBTT_TIMER      0x1124u
 
 #define MAC_SYS_CTRL_RESET_CSR  0x00000001u
 #define MAC_SYS_CTRL_RESET_BBP  0x00000002u
@@ -153,6 +156,22 @@ static inic_u32 r53_read(inic_u32 off)
 static void r53_write(inic_u32 off, inic_u32 val)
 {
 	*wifi53_reg(off) = val;
+}
+
+/* Low 32 bits of the MAC TSF timer in microseconds. */
+inic_u32 inic_wifi53_tsf(void)
+{
+	if (!wifi53_inited)
+		return 0;
+	return r53_read(REG_TSF_TIMER_DW0);
+}
+
+/* Time left until the next TBTT, in microseconds (units are 1/16 TU). */
+inic_u32 inic_wifi53_tbtt_us(void)
+{
+	if (!wifi53_inited)
+		return 0;
+	return r53_read(REG_TBTT_TIMER) * 64u;
 }
 
 static int r53_wait(inic_u32 off, inic_u32 mask, inic_u32 want)
@@ -998,6 +1017,11 @@ int inic_wifi53_init(void)
 	/* Rest of rt2800_init_registers() for RT5392 (generated table). */
 	rt5392_apply_mac_table(r53_read, r53_write);
 	rt5392_clear_tables(r53_read, r53_write);
+
+	/* Keep PS-Poll and other control frames for AP power-save support. */
+	reg = r53_read(REG_RX_FILTER_CFG);
+	reg &= ~0x00012000u; /* DROP_PSPOLL (bit 13) | DROP_CNTL (bit 16) */
+	r53_write(REG_RX_FILTER_CFG, reg);
 
 	r53_init_bbp();
 	r53_init_rfcsr();

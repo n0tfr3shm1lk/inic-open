@@ -10,9 +10,10 @@
  * The layer is independent of the hardware: it only produces and consumes
  * raw 802.11 frames through struct inic_ap_ops, so it can be tested on a
  * host. Supported: open system authentication, association, probe
- * responses, hardware beacons, data bridging between 802.11 and Ethernet.
- * Not supported: encryption (WPA/WEP), power-save buffering, HT/VHT,
- * station inactivity timeouts.
+ * responses, hardware beacons, data bridging between 802.11 and Ethernet,
+ * power-save buffering (TIM + PS-Poll), DTIM buffering of group traffic
+ * and station inactivity timeouts.
+ * Not supported: encryption (WPA/WEP), HT/VHT.
  */
 
 #define INIC_AP_TX_RATE_CCK_1M   0u /* inic_wifi_tx rate codes */
@@ -24,6 +25,9 @@
 #define INIC_AP_BEACON_MAX_TU     1000u
 
 #define INIC_AP_FRAME_MAX 1100u /* largest frame the AP builds */
+#define INIC_AP_PS_DEPTH  4u    /* buffered frames per sleeping station */
+#define INIC_AP_GROUP_DEPTH 4u  /* buffered group frames (until DTIM) */
+#define INIC_AP_STA_TIMEOUT_US 300000000u /* station inactivity timeout */
 
 /* 802.11 status / reason codes used here. */
 #define IEEE80211_STATUS_SUCCESS        0u
@@ -35,13 +39,23 @@
 #define IEEE80211_REASON_CLASS2         6u
 #define IEEE80211_REASON_CLASS3         7u
 
+struct inic_ap_ps_frame {
+	inic_u32 len;
+	inic_u32 rate;
+	inic_u32 flags;
+	inic_u8  data[INIC_AP_FRAME_MAX];
+};
+
 struct inic_ap_sta {
 	inic_u8  mac[6];
 	inic_u8  state; /* 0 = free, INIC_AP_STA_AUTH, INIC_AP_STA_ASSOC */
 	inic_u8  flags; /* STA_F_* in ap.c */
-	inic_u32 last; /* value of ap->clock at the last frame from the STA */
+	inic_u8  ps_head;
+	inic_u8  ps_count;
+	inic_u32 last_us; /* ap->now_us at the last frame from the STA */
 	inic_u32 rx_frames;
 	inic_u32 tx_frames;
+	struct inic_ap_ps_frame ps[INIC_AP_PS_DEPTH];
 };
 
 struct inic_ap_ops {
@@ -71,12 +85,15 @@ struct inic_ap {
 	inic_u8  ssid[INIC_AP_MAX_SSID];
 	inic_u32 channel;
 	inic_u32 beacon_int;
-	inic_u32 clock;
+	inic_u32 now_us;      /* time of the last inic_ap_tick() */
+	inic_u8  group_head;
+	inic_u8  group_count;
 	inic_u16 seq;
 	inic_u32 rx_mgmt;
 	inic_u32 rx_data;
 	inic_u32 tx_data;
 	inic_u32 dropped;
+	struct inic_ap_ps_frame group[INIC_AP_GROUP_DEPTH];
 	struct inic_ap_sta sta[INIC_AP_MAX_STA];
 };
 
@@ -95,6 +112,19 @@ void inic_ap_stop(struct inic_ap *ap);
 
 /* Feed one received 802.11 frame (without FCS) into the AP. */
 void inic_ap_rx(struct inic_ap *ap, const inic_u8 *frame, inic_u32 len);
+
+/*
+ * Periodic housekeeping, called from the main loop with a monotonic time in
+ * microseconds. Drops stations that have been silent for
+ * INIC_AP_STA_TIMEOUT_US.
+ */
+void inic_ap_tick(struct inic_ap *ap, inic_u32 now_us);
+
+/*
+ * DTIM event: called right after a beacon that carries a DTIM was sent.
+ * Sends the buffered group frames and clears the TIM group bit.
+ */
+void inic_ap_dtim(struct inic_ap *ap);
 
 /*
  * Send an Ethernet frame to the air. Returns 0, -1 (AP not running),
