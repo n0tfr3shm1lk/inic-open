@@ -260,7 +260,11 @@ radio1, ноутбук (Intel 7265) підключився через WPA2-PSK, 
 (group message 1/2), ping 10/10 до і після rekey, `dropped`=0; з
 `wifi.powersave 3` (enable) ноутбук теж підключився і дав ping 10/10 до і
 після rekey. `gtk_replay` стартує вище за pairwise replay counter, інакше
-wpa_supplicant відкидає group message 1 як старий.
+wpa_supplicant відкидає group message 1 як старий. EAPOL для станції з
+PS-бітом буферизується в її PS-черзі (інакше ретраї group message 1 без
+відповіді); після цього rekey на 5 ГГц (radio0, WPA2, канал 36, rekey 10 с)
+давав +1 `eapol_tx` і +1 `eapol_rx` кожні 10 с, ping 10/10 до і після rekey,
+`dropped`=0.
 
 ## Ще не зроблено (RT5392L)
 

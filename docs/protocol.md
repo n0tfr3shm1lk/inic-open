@@ -301,7 +301,11 @@ inicctl ap-stop                     # зупинити обидві AP
   (key_info 0x0302, MIC) перевіряється за replay і MIC і знімає очікування.
   `rekey` у `inicctl ap-start`. На EasyBox (RT5392L, rekey 10 с) кожні 10 с
   `eapol_tx` і `eapol_rx` зростали на 1, ping 10/10 до і після rekey, з
-  power save вимкненим і увімкненим (`dropped`=0).
+  power save вимкненим і увімкненим (`dropped`=0). EAPOL-кадри для
+  станції в PS теж ставляться в її PS-чергу (з TIM), а не шлються напряму,
+  тому rekey працює і з увімкненим power save; на 5 ГГц WPA2 (`ap-start 36
+  openmcu5 pass <пароль> radio0 rekey 10`) rekey кожні 10 с давав +1
+  `eapol_tx` і +1 `eapol_rx`, ping 10/10 до і після rekey, `dropped`=0.
 - ANonce і GTK беруться з пулу ентропії в `struct inic_ap` (SHA-1 від
   лічильників, часу, MAC/SSID, кадрів RX і tick). Це не сертифікований
   CSPRNG, але ключі більше не є детермінованим хешем пароля.

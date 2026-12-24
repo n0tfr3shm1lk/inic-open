@@ -922,6 +922,17 @@ static void ap_eapol_send(struct inic_ap *ap, struct inic_ap_sta *s,
 			return;
 		flen = MGMT_HDR_LEN + 8 + plen + 8;
 	}
+	if (s->flags & STA_F_PS) {
+		/* Buffered unicast: the station fetches it with PS-Poll. */
+		if (sta_ps_push(s, b, flen, ap_data_rate(ap, s),
+				INIC_WIFI_TXF_ACK)) {
+			ap->dropped++;
+			return;
+		}
+		ap_refresh_beacon(ap);
+		ap->eapol_tx++;
+		return;
+	}
 	if (!ap->ops.tx || ap->ops.tx(b, flen, ap_data_rate(ap, s),
 				      INIC_WIFI_TXF_ACK)) {
 		ap->dropped++;
