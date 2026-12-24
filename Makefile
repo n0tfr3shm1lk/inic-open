@@ -63,6 +63,7 @@ test: $(BUILD)/test_image $(BUILD)/test_proto $(BUILD)/test_ap $(BUILD)/test_sta
 	$(BUILD)/test_wifi53
 	$(BUILD)/test_wifi53_power
 	python3 tests/test_regtools.py
+	python3 tests/test_mcu_fw.py
 
 firmware-mips:
 	$(MAKE) -C firmware CROSS_COMPILE=$(CROSS_COMPILE)

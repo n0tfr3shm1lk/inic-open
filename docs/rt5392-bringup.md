@@ -200,6 +200,37 @@ Host-тест `tests/test_wifi53.c` перевіряє значення, пор�
 (вони нелінійні: `0x7800..0x7e00`, `0x7200`, `0x7400`, `0x5dc0`, `0x5bc0`) і
 CRC на незалежному еталоні.
 
+## Відкрита MCU-прошивка (заміна `rt2860.bin`)
+
+`firmware/mcu/rt5392_mcu.asm` — мінімальна відкрита 8051-прошивка для MCU
+RT5392. Її збирає `tools/build_rt5392_mcu.py` у 8 КіБ образ з CRC-16 у двох
+останніх байтах, як очікує `r53_load_firmware` і `wifi53_fw_crc_ok`:
+
+```sh
+python3 tools/build_rt5392_mcu.py firmware/mcu/rt5392_mcu.asm build/rt5392_mcu.bin
+inicctl fw2 build/rt5392_mcu.bin   # на пристрої, замість /lib/firmware/rt2860.bin
+```
+
+Прошивка робить лише те, що потрібно нашій host-стороні:
+
+- виставляє `PBF_SYS_CTRL` READY (0x80) і два MCU-регістри 0x0418/0x041a,
+  як вендорський boot-шлях;
+- обслуговує BBP agent: переносить `H2M_BBP_AGENT` (0x7028..0x702a) у
+  `BBP_CSR_CFG` (0x101c..0x101e), чекає BUSY і повертає всі три байти назад;
+- відповідає на команди mailbox 0x72 (boot), 0x30 (sleep), 0x31 (wakeup),
+  0x80 (BBP agent): записує токен у вільний слот `H2M_MAILBOX_CID` і нуль у
+  `H2M_MAILBOX_STATUS`, потім звільняє owner-байт 0x7013.
+
+Не реалізовано: вендорські калібрування RF, стан живлення sleep/wakeup,
+таймери й переривання MCU. Калібрувальні значення BBP/RF задає host-прошивка.
+EEPROM `iNIC_e2p1.bin` все одно потрібен: це дані конкретної плати.
+
+Перевірено на EasyBox з host-прошивкою fw10: `wifi-init 1` повертає
+`init_status: 0`, `bbp_version: 0x76`; `channel 6 1` повертає ті самі
+`rfcsr*/bbp*` значення, що й вендорський `rt2860.bin` (0xf3/0x07, bbp66=0x30,
+bbp3=0x0c, bbp4=0x40, bbp105=0x3c). Мережеві TX/RX з цією MCU-прошивкою ще
+не перевірені.
+
 ## Ще не зроблено (RT5392L)
 
 - Решта `rt2800_enable_radio`: MCU-команди, калібровки, `rt2800_init_bbp`
