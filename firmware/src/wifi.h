@@ -27,6 +27,7 @@ int inic_wifi_rx(struct inic_wifi_rx_rsp *rsp, inic_u8 *frame, inic_u32 maxlen);
 int inic_wifi_beacon_set(const inic_u8 *frame, inic_u32 len,
 			 inic_u32 interval_tu, int band5);
 void inic_wifi_beacon_stop(void);
+void inic_wifi_tsf_start(void);
 int inic_wifi_get_mac(inic_u8 mac[6]);
 inic_u32 inic_wifi_tsf(void);
 inic_u32 inic_wifi_tbtt_us(void);
@@ -42,6 +43,7 @@ int inic_wifi53_rx(struct inic_wifi_rx_rsp *rsp, inic_u8 *frame, inic_u32 maxlen
 int inic_wifi53_beacon_set(const inic_u8 *frame, inic_u32 len,
 			   inic_u32 interval_tu, int band5);
 void inic_wifi53_beacon_stop(void);
+void inic_wifi53_tsf_start(void);
 int inic_wifi53_get_mac(inic_u8 mac[6]);
 inic_u32 inic_wifi53_tsf(void);
 inic_u32 inic_wifi53_tbtt_us(void);

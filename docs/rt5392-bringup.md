@@ -96,6 +96,30 @@ ch1 RX не працював взагалі.
 `0x4000` L2PAD. `UNICAST_TO_ME_MASK` (0x100c біти 23:16) на RT5392 не
 тримається (читається 0) — це нормально, на прийом не впливає.
 
+## Режим клієнта (STA) на 2.4 ГГц
+
+`firmware/src/sta.c` + STA-порти в `main.c` (протокол — `docs/protocol.md`).
+Перевірено на залізі, канал 6, обидві комбінації:
+
+- AP на radio1 + STA на radio0 (до тієї ж мережі): `state` connected,
+  `sta-data` -> `ap-status` `rx_data` росте, relay повертаеться хосту як
+  `STA_DATA`; `ap-data` -> `sta-status` `rx_data` росте.
+- AP на radio0 + STA на radio1: те саме; `sta-stop` + `sta-start` дає
+  повторну асоціацію (`ap-status` `rx_mgmt` росте).
+
+Що знадобилося:
+
+- **TSF у режимі STA**: на RT5392 TSF не тікає, поки `BCN_TIME_CFG` не має
+  TICKING | TSF_SYNC=INFRA (`inic_wifi53_tsf_start`). Без цього монотонний
+  час прошивки стоїть і `inic_sta_tick` не пересилає probe/auth/assoc
+  (клієнт міг застрягнути в стані assoc). Для radio0 TSF іде завжди;
+  `inic_wifi_tsf_start` ставить такий самий режим і для нього.
+- **RX_FILTER_CFG (0x1400) = 0** для RT5392: `inicctl wr 0xC0001400 00000000`
+  потрібно і коли radio1 — AP (прийом unicast mgmt), і коли radio1 — STA
+  (прийом beacon/auth/assoc response). Для radio0 не потрібно.
+- AP і STA на одному радіо взаємовиключні: `sta_glue_start`/`ap_glue_start`
+  зупиняють один одного (спільне кільце RX і канал).
+
 ## Завантаження MCU-прошивки (`r53_load_firmware`)
 
 Тепер повторює mainline крок у крок: AUTOWAKEUP_CFG = 0; очікування MAC_CSR0;

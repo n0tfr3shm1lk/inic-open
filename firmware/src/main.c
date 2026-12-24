@@ -3,6 +3,7 @@
 #include "inic_image.h"
 #include "wifi.h"
 #include "ap.h"
+#include "sta.h"
 #include "util.h"
 
 #ifndef INIC_FW_NAME
@@ -57,8 +58,10 @@ struct ap_port {
 };
 
 static struct ap_port g_port[2];
+static struct inic_sta g_sta[2];
 static struct inic_proto *g_proto;
 static int g_ap_cur = -1; /* port started last: the default for AP_* */
+static int g_sta_cur = -1; /* station started last: the default for STA_* */
 
 /*
  * Monotonic time for the AP. The hardware TSF restarts whenever the beacon
@@ -153,6 +156,33 @@ static const struct inic_ap_ops ap_ops##N = {				\
 AP_PORT_OPS(0)
 AP_PORT_OPS(1)
 
+static void sta_port_to_host(int n, const inic_u8 *eth, inic_u32 len)
+{
+	unsigned char buf[INIC_MAX_PAYLOAD];
+	inic_u32 nlen = len + 4;
+
+	if (!g_proto || nlen > sizeof(buf))
+		return;
+	inic_put_le32(buf, (inic_u32)n);
+	inic_memcpy(buf + 4, eth, len);
+	inic_proto_send(g_proto, INIC_MSG_STA_DATA, INIC_F_RSP, 0, buf, nlen);
+}
+
+#define STA_PORT_OPS(N)							\
+static int sta_tx##N(const inic_u8 *f, inic_u32 l, inic_u32 r, inic_u32 fl)	\
+{ return ap_port_tx(N, f, l, r, fl); }					\
+static int sta_chan##N(int ch) { return ap_port_set_channel(N, ch); }		\
+static void sta_host##N(const inic_u8 *e, inic_u32 l)				\
+{ sta_port_to_host(N, e, l); }						\
+static const struct inic_sta_ops sta_ops##N = {				\
+	.set_channel = sta_chan##N,						\
+	.tx = sta_tx##N,							\
+	.to_host = sta_host##N,							\
+};
+
+STA_PORT_OPS(0)
+STA_PORT_OPS(1)
+
 static int ap_glue_start(int radio, inic_u32 channel, inic_u32 beacon_int,
 			 inic_u32 flags, const inic_u8 *ssid,
 			 inic_u32 ssid_len, inic_u8 bssid[6],
@@ -167,10 +197,12 @@ static int ap_glue_start(int radio, inic_u32 channel, inic_u32 beacon_int,
 		return -2;
 	if (n == 1 && (channel < 1 || channel > 14))
 		return -2;
-	if (n == 0 && channel <= 14)
-		return -2;
 	p = &g_port[n];
 	inic_ap_stop(&p->ap);
+	/* The AP and the station share the radio and its RX ring. */
+	inic_sta_stop(&g_sta[n]);
+	if (g_sta_cur == n)
+		g_sta_cur = -1;
 	if (p->radio == 1) {
 		if (inic_wifi53_init())
 			return -5;
@@ -230,7 +262,102 @@ static int ap_glue_tx_eth(int radio, const inic_u8 *eth, inic_u32 len)
 	return inic_ap_tx_eth(&g_port[n].ap, eth, len);
 }
 
-/* Drain the Wi-Fi RX rings into the AP state machines. */
+/* ---- station (client) glue ------------------------------------------- */
+
+static int sta_glue_start(int radio, inic_u32 channel, const inic_u8 *ssid,
+			  inic_u32 ssid_len, inic_u8 bssid[6])
+{
+	struct ap_port *p;
+	struct inic_sta *st;
+	inic_u8 mac[6];
+	int rc, n;
+
+	n = (radio >= 0) ? radio : (channel <= 14 ? 1 : 0);
+	if (n != 0 && n != 1)
+		return -2;
+	if (n == 1 && (channel < 1 || channel > 14))
+		return -2;
+	p = &g_port[n];
+	/* Stop the AP on this radio: station and AP share the RX ring. */
+	inic_ap_stop(&p->ap);
+	if (g_ap_cur == n)
+		g_ap_cur = -1;
+	st = &g_sta[n];
+	inic_sta_stop(st);
+	if (p->radio == 1) {
+		if (inic_wifi53_init())
+			return -5;
+		if (inic_wifi53_get_mac(mac))
+			return -5;
+	} else {
+		if (inic_wifi_get_mac(mac))
+			return -5;
+	}
+	inic_sta_init(st, (p->radio == 1) ? &sta_ops1 : &sta_ops0, mac);
+	if (p->radio == 1)
+		inic_wifi53_tsf_start();
+	else
+		inic_wifi_tsf_start();
+	p->time_us = 0;
+	p->tsf_last = (p->radio == 1) ? inic_wifi53_tsf() : inic_wifi_tsf();
+	p->tbtt_seen = 0;
+	rc = inic_sta_start(st, channel, ssid, ssid_len);
+	if (!rc) {
+		inic_memset(bssid, 0, 6);
+		g_sta_cur = n;
+	}
+	return rc;
+}
+
+static int sta_glue_stop(int radio)
+{
+	int n;
+
+	if (radio < 0) {
+		for (n = 0; n < 2; n++)
+			inic_sta_stop(&g_sta[n]);
+		g_sta_cur = -1;
+		return 0;
+	}
+	if (radio > 1)
+		return -2;
+	inic_sta_stop(&g_sta[radio]);
+	if (g_sta_cur == radio)
+		g_sta_cur = -1;
+	return 0;
+}
+
+static int sta_port_pick(int radio)
+{
+	int n = radio;
+
+	if (n < 0) {
+		n = g_sta_cur;
+		if (n < 0 && g_sta[1].running)
+			n = 1;
+		if (n < 0 && g_sta[0].running)
+			n = 0;
+		if (n < 0)
+			n = 1; /* default: the 2.4 GHz radio */
+	}
+	return n;
+}
+
+static inic_u32 sta_glue_status(int radio, inic_u8 *out, inic_u32 max)
+{
+	int n = (radio == 0 || radio == 1) ? radio : sta_port_pick(radio);
+
+	return inic_sta_status(&g_sta[n], out, max);
+}
+
+static int sta_glue_tx_eth(int radio, const inic_u8 *eth, inic_u32 len)
+{
+	int n = (radio == 0 || radio == 1) ? radio : sta_port_pick(radio);
+
+	return inic_sta_tx_eth(&g_sta[n], eth, len);
+}
+
+/* Drain the Wi-Fi RX rings into the AP / station state machines. */
 static void ap_poll(void)
 {
 	struct inic_wifi_rx_rsp rsp;
@@ -238,7 +365,23 @@ static void ap_poll(void)
 
 	for (n = 0; n < 2; n++) {
 		struct ap_port *p = &g_port[n];
+		struct inic_sta *st = &g_sta[n];
 
+		if (!p->ap.running && st->running) {
+			inic_sta_tick(st, ap_port_time_us(p));
+			for (budget = 0; budget < 8; budget++) {
+				int rc = (p->radio == 1) ?
+					inic_wifi53_rx(&rsp, p->rx_buf,
+						       sizeof(p->rx_buf)) :
+					inic_wifi_rx(&rsp, p->rx_buf,
+						     sizeof(p->rx_buf));
+
+				if (rc || rsp.status)
+					break;
+				inic_sta_rx(st, p->rx_buf, rsp.len);
+			}
+			continue;
+		}
 		if (!p->ap.running)
 			continue;
 		inic_ap_tick(&p->ap, ap_port_time_us(p));
@@ -303,11 +446,17 @@ int main(void)
 		g_port[0].radio = 0;
 		inic_ap_init(&g_port[1].ap, &ap_ops1, zero_mac);
 		g_port[1].radio = 1;
+		inic_sta_init(&g_sta[0], &sta_ops0, zero_mac);
+		inic_sta_init(&g_sta[1], &sta_ops1, zero_mac);
 		g_proto = &proto;
 		proto.ap_start = ap_glue_start;
 		proto.ap_stop = ap_glue_stop;
 		proto.ap_status = ap_glue_status;
 		proto.ap_tx_eth = ap_glue_tx_eth;
+		proto.sta_start = sta_glue_start;
+		proto.sta_stop = sta_glue_stop;
+		proto.sta_status = sta_glue_status;
+		proto.sta_tx_eth = sta_glue_tx_eth;
 	}
 	inic_proto_log(&proto, INIC_FW_NAME " firmware started\n");
 

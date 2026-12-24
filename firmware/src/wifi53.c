@@ -95,6 +95,7 @@
 
 #define BCN_TIME_CFG_TICKING        0x00010000u
 #define BCN_TIME_CFG_TSF_SYNC       0x00060000u
+#define BCN_TIME_CFG_TSF_SYNC_INFRA (2u << 17)
 #define BCN_TIME_CFG_TBTT_ENABLE    0x00080000u
 #define BCN_TIME_CFG_BEACON_GEN     0x00100000u
 
@@ -906,6 +907,23 @@ void inic_wifi53_beacon_stop(void)
 	r53_write(REG_BCN_TIME_CFG, reg);
 	for (i = 0; i < WIFI53_TXWI_SIZE; i += 4)
 		r53_write(base + i, 0);
+}
+
+/*
+ * Free-running microsecond clock for station mode: infrastructure TSF sync
+ * without beacons. Used only as the firmware time base.
+ */
+void inic_wifi53_tsf_start(void)
+{
+	inic_u32 reg;
+
+	if (!wifi53_inited)
+		return;
+	reg = r53_read(REG_BCN_TIME_CFG);
+	reg &= ~(BCN_TIME_CFG_TICKING | BCN_TIME_CFG_TSF_SYNC |
+		 BCN_TIME_CFG_TBTT_ENABLE | BCN_TIME_CFG_BEACON_GEN);
+	reg |= BCN_TIME_CFG_TICKING | BCN_TIME_CFG_TSF_SYNC_INFRA;
+	r53_write(REG_BCN_TIME_CFG, reg);
 }
 
 int inic_wifi53_get_mac(inic_u8 mac[6])

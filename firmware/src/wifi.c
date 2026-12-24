@@ -1521,6 +1521,25 @@ void inic_wifi_beacon_stop(void)
 		inic_wifi_reg_write(base + i, 0);
 }
 
+/*
+ * Free-running microsecond clock for station mode: infrastructure TSF sync
+ * without beacons. Used only as the firmware time base.
+ */
+void inic_wifi_tsf_start(void)
+{
+	inic_u32 reg;
+
+	if (!wifi_inited)
+		return;
+	reg = inic_wifi_reg_read(RT_R_BCN_TIME_CFG);
+	SETF(reg, BCN_TIME_CFG_TSF_TICKING, 0);
+	SETF(reg, BCN_TIME_CFG_TBTT_ENABLE, 0);
+	SETF(reg, BCN_TIME_CFG_BEACON_GEN, 0);
+	SETF(reg, BCN_TIME_CFG_TSF_SYNC, 2); /* infra */
+	SETF(reg, BCN_TIME_CFG_TSF_TICKING, 1);
+	inic_wifi_reg_write(RT_R_BCN_TIME_CFG, reg);
+}
+
 /* Factory MAC; fails while no EEPROM image was supplied. */
 int inic_wifi_get_mac(inic_u8 mac[6])
 {

@@ -43,6 +43,10 @@ enum inic_msg_type {
 	INIC_MSG_AP_STATUS  = 19,
 	INIC_MSG_AP_DATA    = 20,
 	INIC_MSG_FW53       = 21,
+	INIC_MSG_STA_START  = 22,
+	INIC_MSG_STA_STOP   = 23,
+	INIC_MSG_STA_STATUS = 24,
+	INIC_MSG_STA_DATA   = 25,
 };
 
 #define INIC_F_REQ   0x0001
@@ -270,6 +274,47 @@ struct inic_ap_sta_info {
 	inic_u32 state;
 	inic_u32 rx_frames;
 	inic_u32 tx_frames;
+} __packed;
+
+/*
+ * Station (client) mode: open network only, on the channel given by the host.
+ *
+ * STA_START  req: struct inic_sta_start_req   rsp: struct inic_sta_start_rsp
+ * STA_STOP   req: u32 radio (empty = all)    rsp: empty
+ * STA_STATUS req: u32 radio (empty = auto)   rsp: struct inic_sta_status_hdr
+ * STA_DATA   req: u32 radio + Ethernet frame; rsp: s32 status
+ *            (adapter -> host: unsolicited RSP frame, seq 0, payload is
+ *            u32 radio + Ethernet frame received from the AP)
+ *
+ * The station shares a radio with the AP: starting one stops the other.
+ */
+#define INIC_STA_STATE_SCAN      1u /* probe sent, waiting for beacon */
+#define INIC_STA_STATE_AUTH      2u /* auth sent, waiting for response */
+#define INIC_STA_STATE_ASSOC     3u /* assoc request sent */
+#define INIC_STA_STATE_CONNECTED 4u
+
+struct inic_sta_start_req {
+	inic_u32 channel;
+	inic_u32 ssid_len;
+	inic_u8  ssid[INIC_AP_MAX_SSID];
+	inic_u32 radio; /* INIC_AP_RADIO_AUTO selects by channel */
+} __packed;
+
+struct inic_sta_start_rsp {
+	inic_s32 status;
+	inic_u32 channel;
+	inic_u8  bssid[8];
+} __packed;
+
+struct inic_sta_status_hdr {
+	inic_u32 running;
+	inic_u32 channel;
+	inic_u8  bssid[8];
+	inic_u32 state;
+	inic_u32 rx_mgmt;
+	inic_u32 rx_data;
+	inic_u32 tx_data;
+	inic_u32 dropped;
 } __packed;
 
 struct inic_ap_status_hdr {

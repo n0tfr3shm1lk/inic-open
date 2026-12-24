@@ -30,6 +30,10 @@ static const char *msg_name(unsigned int type)
 	case INIC_MSG_WIFI_RX: return "WIFI_RX";
 	case INIC_MSG_EEPROM: return "EEPROM";
 	case INIC_MSG_FW53: return "FW53";
+	case INIC_MSG_STA_START: return "STA_START";
+	case INIC_MSG_STA_STOP: return "STA_STOP";
+	case INIC_MSG_STA_STATUS: return "STA_STATUS";
+	case INIC_MSG_STA_DATA: return "STA_DATA";
 	default: return "?";
 	}
 }
@@ -235,6 +239,39 @@ static int read_frame(int fd, int timeout_ms)
 		       eth[0], eth[1], eth[2], eth[3], eth[4], eth[5], eth[6],
 		       eth[7], eth[8], eth[9], eth[10], eth[11],
 		       (eth[12] << 8) | eth[13], len - 4);
+	} else if (type == INIC_MSG_STA_START &&
+		   len >= sizeof(struct inic_sta_start_rsp)) {
+		printf("  status: %d\n", (int)inic_get_le32(pay + 0));
+		printf("  channel: %u\n", inic_get_le32(pay + 4));
+		printf("  bssid: %02x:%02x:%02x:%02x:%02x:%02x\n", pay[8],
+		       pay[9], pay[10], pay[11], pay[12], pay[13]);
+	} else if (type == INIC_MSG_STA_STATUS &&
+		   len >= sizeof(struct inic_sta_status_hdr)) {
+		unsigned int st = inic_get_le32(pay + 16);
+		const char *name = st == INIC_STA_STATE_SCAN ? "scan" :
+			st == INIC_STA_STATE_AUTH ? "auth" :
+			st == INIC_STA_STATE_ASSOC ? "assoc" :
+			st == INIC_STA_STATE_CONNECTED ? "connected" :
+			"idle";
+
+		printf("  running: %u\n", inic_get_le32(pay + 0));
+		printf("  channel: %u\n", inic_get_le32(pay + 4));
+		printf("  bssid: %02x:%02x:%02x:%02x:%02x:%02x\n", pay[8],
+		       pay[9], pay[10], pay[11], pay[12], pay[13]);
+		printf("  state: %s (%u)\n", name, st);
+		printf("  rx_mgmt: %u  rx_data: %u  tx_data: %u  dropped: %u\n",
+		       inic_get_le32(pay + 20), inic_get_le32(pay + 24),
+		       inic_get_le32(pay + 28), inic_get_le32(pay + 32));
+	} else if (type == INIC_MSG_STA_DATA && len == 4) {
+		printf("  status: %d\n", (int)inic_get_le32(pay));
+	} else if (type == INIC_MSG_STA_DATA && len >= 18) {
+		const unsigned char *eth = pay + 4;
+
+		printf("  radio %u eth %02x:%02x:%02x:%02x:%02x:%02x <- %02x:%02x:%02x:%02x:%02x:%02x type 0x%04x, %u bytes\n",
+		       inic_get_le32(pay),
+		       eth[0], eth[1], eth[2], eth[3], eth[4], eth[5], eth[6],
+		       eth[7], eth[8], eth[9], eth[10], eth[11],
+		       (eth[12] << 8) | eth[13], len - 4);
 	} else if (len > 0) {
 		printf("  ");
 		for (unsigned int i = 0; i < len; i++) {
@@ -259,7 +296,7 @@ int main(int argc, char **argv)
 
 	if (argc < 2) {
 		fprintf(stderr,
-			"usage: %s ping [text] | hello | wifi [radio] | wifi-init [radio] | channel <n> [radio] | eeprom2 <file> | tx <hex> [rate] [flags] | rx [tries] | ap-start <ch> <ssid> [hidden] [tu] [radio0|radio1] | ap-stop [radio0|radio1] | ap-status [radio0|radio1] | ap-data [radio0|radio1] <hex_eth> | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
+			"usage: %s ping [text] | hello | wifi [radio] | wifi-init [radio] | channel <n> [radio] | eeprom2 <file> | tx <hex> [rate] [flags] | rx [tries] | ap-start <ch> <ssid> [hidden] [tu] [radio0|radio1] | ap-stop [radio0|radio1] | ap-status [radio0|radio1] | ap-data [radio0|radio1] <hex_eth> | sta-start <ch> <ssid> [radio0|radio1] | sta-stop [radio0|radio1] | sta-status [radio0|radio1] | sta-data [radio0|radio1] <hex_eth> | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
 			argv[0]);
 		return 2;
 	}
@@ -621,6 +658,118 @@ int main(int argc, char **argv)
 			radio = ap_radio_arg(argv[2], &given);
 		buf[0] = strcmp(cmd, "ap-stop") == 0 ? INIC_MSG_AP_STOP :
 							 INIC_MSG_AP_STATUS;
+		if (given)
+			inic_put_le32(buf + 1, radio);
+		len = given ? 5 : 1;
+		if (write(fd, buf, len) != (ssize_t)len) {
+			perror("write");
+			close(fd);
+			return 1;
+		}
+		want_type = buf[0];
+		rc = read_frame(fd, 5000);
+		close(fd);
+		return rc;
+	}
+
+	if (strcmp(cmd, "sta-start") == 0) {
+		unsigned long ch;
+		unsigned int radio = INIC_AP_RADIO_AUTO;
+		size_t slen;
+		int rc, given = 0;
+
+		if (argc < 4) {
+			fprintf(stderr, "usage: %s sta-start <channel> <ssid> [radio0|radio1]\n", argv[0]);
+			close(fd);
+			return 2;
+		}
+		ch = strtoul(argv[2], NULL, 0);
+		slen = strlen(argv[3]);
+		if (slen == 0 || slen > INIC_AP_MAX_SSID) {
+			fprintf(stderr, "ssid must be 1..%u bytes\n", INIC_AP_MAX_SSID);
+			close(fd);
+			return 2;
+		}
+		if (argc >= 5) {
+			radio = ap_radio_arg(argv[4], &given);
+			if (!given) {
+				fprintf(stderr, "usage: %s sta-start <channel> <ssid> [radio0|radio1]\n", argv[0]);
+				close(fd);
+				return 2;
+			}
+		}
+		memset(buf, 0, sizeof(struct inic_sta_start_req) + 1);
+		buf[0] = INIC_MSG_STA_START;
+		inic_put_le32(buf + 1, (unsigned int)ch);
+		inic_put_le32(buf + 5, (unsigned int)slen);
+		memcpy(buf + 9, argv[3], slen);
+		inic_put_le32(buf + 41, radio);
+		if (write(fd, buf, 1 + sizeof(struct inic_sta_start_req)) !=
+		    (ssize_t)(1 + sizeof(struct inic_sta_start_req))) {
+			perror("write");
+			close(fd);
+			return 1;
+		}
+		want_type = INIC_MSG_STA_START;
+		rc = read_frame(fd, 5000);
+		close(fd);
+		return rc;
+	}
+
+	if (strcmp(cmd, "sta-data") == 0) {
+		const char *hex;
+		size_t hlen, nbytes;
+		unsigned int radio = INIC_AP_RADIO_AUTO;
+		int rc, ai = 2, given = 0;
+
+		if (argc >= 3)
+			radio = ap_radio_arg(argv[2], &given);
+		if (given)
+			ai = 3;
+		if (argc <= ai) {
+			fprintf(stderr, "usage: %s sta-data [radio0|radio1] <hex_eth_frame>\n", argv[0]);
+			close(fd);
+			return 2;
+		}
+		hex = argv[ai];
+		hlen = strlen(hex);
+		if ((hlen & 1) || hlen == 0 || hlen / 2 > INIC_MAX_PAYLOAD - 4) {
+			fprintf(stderr, "bad hex frame\n");
+			close(fd);
+			return 2;
+		}
+		nbytes = hlen / 2;
+		for (size_t i = 0; i < nbytes; i++) {
+			unsigned int v;
+
+			if (sscanf(hex + 2 * i, "%2x", &v) != 1) {
+				fprintf(stderr, "bad hex frame\n");
+				close(fd);
+				return 2;
+			}
+			buf[1 + 4 + i] = (unsigned char)v;
+		}
+		buf[0] = INIC_MSG_STA_DATA;
+		inic_put_le32(buf + 1, radio);
+		if (write(fd, buf, 1 + 4 + nbytes) != (ssize_t)(1 + 4 + nbytes)) {
+			perror("write");
+			close(fd);
+			return 1;
+		}
+		want_type = INIC_MSG_STA_DATA;
+		rc = read_frame(fd, 5000);
+		close(fd);
+		return rc;
+	}
+
+	if (strcmp(cmd, "sta-stop") == 0 || strcmp(cmd, "sta-status") == 0) {
+		unsigned int radio = INIC_AP_RADIO_AUTO;
+		int rc, given = 0;
+
+		if (argc >= 3)
+			radio = ap_radio_arg(argv[2], &given);
+		buf[0] = strcmp(cmd, "sta-stop") == 0 ? INIC_MSG_STA_STOP :
+							 INIC_MSG_STA_STATUS;
 		if (given)
 			inic_put_le32(buf + 1, radio);
 		len = given ? 5 : 1;

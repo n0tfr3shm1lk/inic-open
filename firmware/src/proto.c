@@ -523,6 +523,83 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 				       INIC_F_RSP | (status ? INIC_F_ERR : 0),
 				       seq, rsp, sizeof(rsp));
 	}
+	case INIC_MSG_STA_START: {
+		struct inic_sta_start_rsp rsp;
+		inic_u8 bssid[6];
+		inic_u32 channel, slen;
+		inic_s32 status;
+		int radio = -1;
+
+		if (plen < 8u + INIC_AP_MAX_SSID || !p->sta_start)
+			goto err;
+		channel = inic_get_le32(pay + 0);
+		slen = inic_get_le32(pay + 4);
+		if (plen >= sizeof(struct inic_sta_start_req))
+			radio = ap_radio(inic_get_le32(pay + 8u +
+						       INIC_AP_MAX_SSID));
+		inic_memset(bssid, 0, sizeof(bssid));
+		if (slen == 0 || slen > INIC_AP_MAX_SSID || radio == -2)
+			status = -2;
+		else
+			status = p->sta_start(radio, channel, pay + 8, slen,
+					       bssid);
+		inic_memset(&rsp, 0, sizeof(rsp));
+		rsp.status = status;
+		rsp.channel = channel;
+		if (!status)
+			inic_memcpy(rsp.bssid, bssid, 6);
+		inic_memcpy(payload, &rsp, sizeof(rsp));
+		return inic_proto_send(p, type,
+				       INIC_F_RSP | (status ? INIC_F_ERR : 0),
+				       seq, payload, sizeof(rsp));
+	}
+	case INIC_MSG_STA_STOP: {
+		int radio = -1;
+
+		if (!p->sta_stop)
+			goto err;
+		if (plen >= 4) {
+			radio = ap_radio(inic_get_le32(pay));
+			if (radio == -2)
+				goto err;
+		}
+		if (p->sta_stop(radio) != 0)
+			goto err;
+		return inic_proto_send(p, type, INIC_F_RSP, seq,
+				       (const void *)0, 0);
+	}
+	case INIC_MSG_STA_STATUS: {
+		inic_u32 n;
+		int radio = -1;
+
+		if (!p->sta_status)
+			goto err;
+		if (plen >= 4) {
+			radio = ap_radio(inic_get_le32(pay));
+			if (radio == -2)
+				goto err;
+		}
+		n = p->sta_status(radio, payload, INIC_MAX_PAYLOAD);
+		if (!n)
+			goto err;
+		return inic_proto_send(p, type, INIC_F_RSP, seq, payload, n);
+	}
+	case INIC_MSG_STA_DATA: {
+		inic_u8 rsp[4];
+		inic_s32 status;
+		int radio;
+
+		if (!p->sta_tx_eth || plen < 4)
+			goto err;
+		radio = ap_radio(inic_get_le32(pay));
+		if (radio == -2)
+			goto err;
+		status = p->sta_tx_eth(radio, pay + 4, plen - 4);
+		inic_put_le32(rsp, (inic_u32)status);
+		return inic_proto_send(p, type,
+				       INIC_F_RSP | (status ? INIC_F_ERR : 0),
+				       seq, rsp, sizeof(rsp));
+	}
 	default:
 		return inic_proto_send(p, type, INIC_F_RSP | INIC_F_ERR,
 				       seq, (const void *)0, 0);

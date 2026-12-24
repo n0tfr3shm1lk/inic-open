@@ -286,6 +286,75 @@ inicctl ap-stop                     # зупинити обидві AP
   deauth/disassoc, повторної автентифікації або `AP_STOP`.
 - Одна мережа (один BSSID), HT40 вимкнено.
 
+## Клієнт (STA)
+
+Прошивка містить мінімальний 802.11-клієнт (`firmware/src/sta.c`) для
+відкритої мережі: пошук BSS за каналом хоста (probe request і очікування
+beacon/probe response з потрібним SSID), Open System authentication,
+асоціація, дані ToDS/FromDS. Шар не звертається до регістрів напряму;
+host-тест — `tests/test_sta.c`.
+
+| Тип | Значення | Запит | Відповідь |
+|-----|----------|-------|-----------|
+| `STA_START`  | 22 | `inic_sta_start_req` (44 байти) | `inic_sta_start_rsp` |
+| `STA_STOP`   | 23 | `u32 radio` (порожній = усі) | порожня |
+| `STA_STATUS` | 24 | `u32 radio` (порожній = поточний) | `inic_sta_status_hdr` |
+| `STA_DATA`   | 25 | `u32 radio` + Ethernet-кадр у повітря | `s32 status` |
+
+```c
+struct inic_sta_start_req {     /* всі поля little-endian */
+    u32 channel;                /* канал; хост задає його явно */
+    u32 ssid_len;               /* 1..32 */
+    u8  ssid[32];
+    u32 radio;                  /* 0 = radio0, 1 = radio1, 0xffffffff = авто */
+};
+struct inic_sta_start_rsp { s32 status; u32 channel; u8 bssid[8]; };
+struct inic_sta_status_hdr {    /* зміщення: 0 running, 4 channel, 8 bssid[8], */
+    u32 running, channel;       /* 16 state, 20 rx_mgmt, 24 rx_data, */
+    u8  bssid[8];               /* 28 tx_data, 32 dropped */
+    u32 state, rx_mgmt, rx_data, tx_data, dropped;
+};
+```
+
+Стан: `1` scan, `2` auth, `3` assoc, `4` connected. `STA_START` сама
+викликає вибір каналу. Коди `status` для `STA_START`: `-2` неправильний
+параметр, `-3` канал відхилено радіо, `-4` немає операцій радіо, `-5` у
+прошивку ще не завантажено EEPROM (MAC). `STA_DATA`: `-1` клієнт не
+з'єднаний, `-2` некоректний кадр, `-4` помилка передачі.
+
+Радіо вибирається так само, як для AP: `STA_START` — за каналом (1..14 ->
+radio1), решта команд — остання запущена STA (або перша запущена, або
+radio1). AP і STA на **одному** радіо взаємовиключні: вони ділять кільце RX
+і канал, тому `STA_START` зупиняє AP на цьому радіо, а `AP_START` зупиняє
+STA. AP на одному радіо і STA на іншому працюють одночасно (самотест:
+AP на radio1 ch6, STA на radio0 ch6 до тієї ж мережі).
+
+Кадри `STA_DATA` у напрямку адаптер -> хост приходять без запиту (як
+`AP_DATA`, з `u32 radio` + Ethernet-кадр). `STA_DATA` у бік адаптера
+приймається лише у стані connected.
+
+```sh
+inicctl sta-start 6 open24 radio1    # підключитися до відкритої мережі на ch6
+inicctl sta-status radio1            # стан, BSSID, лічильники
+inicctl sta-data radio1 <hex_eth>    # Ethernet-кадр у повітря
+inicctl listen 10                    # вхідні STA_DATA для хоста
+inicctl sta-stop radio1              # зупинити клієнта
+```
+
+### Обмеження STA
+
+- Лише відкрита мережа: WEP/WPA/WPA2 не підтримуються, захищені кадри
+  (Protected bit) відкидаються.
+- Немає сканування інших каналів і вибору каналу: канал задає хост у
+  `STA_START`, пошук іде лише на ньому.
+- Лише legacy-швидкості: management CCK 1 Мбіт/с (2.4 ГГц) або OFDM
+  6 Мбіт/с (5 ГГц), дані CCK 11 Мбіт/с (rate 3) або OFDM 12 Мбіт/с
+  (rate 6), усе з ACK. Немає HT, QoS (QoS-кадри відкидаються) і power save
+  (клієнт ніколи не ставить PM-біт).
+- Повтори: probe/auth/assoc пересилаються кожні 250 мс, поки немає
+  відповіді. Для STA прошивка вмикає TSF (infra sync) як джерело часу,
+  бо в режимі клієнта він сам не тікає.
+
 ## Приклад обміну
 
 ```
