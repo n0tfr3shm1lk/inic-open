@@ -306,6 +306,8 @@ inicctl ap-stop                     # зупинити обидві AP
   тому rekey працює і з увімкненим power save; на 5 ГГц WPA2 (`ap-start 36
   openmcu5 pass <пароль> radio0 rekey 10`) rekey кожні 10 с давав +1
   `eapol_tx` і +1 `eapol_rx`, ping 10/10 до і після rekey, `dropped`=0.
+- Довга стабільність: 6 хв ping кожну секунду на 5 ГГц WPA2 з rekey 10 с —
+  360/360 пакетів (0% втрат), `eapol_tx`=`eapol_rx`=45, `dropped`=0.
 - ANonce і GTK беруться з пулу ентропії в `struct inic_ap` (SHA-1 від
   лічильників, часу, MAC/SSID, кадрів RX і tick). Це не сертифікований
   CSPRNG, але ключі більше не є детермінованим хешем пароля.

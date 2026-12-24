@@ -264,7 +264,8 @@ wpa_supplicant відкидає group message 1 як старий. EAPOL для 
 PS-бітом буферизується в її PS-черзі (інакше ретраї group message 1 без
 відповіді); після цього rekey на 5 ГГц (radio0, WPA2, канал 36, rekey 10 с)
 давав +1 `eapol_tx` і +1 `eapol_rx` кожні 10 с, ping 10/10 до і після rekey,
-`dropped`=0.
+`dropped`=0. Довгий прогін: 6 хв ping щосекунди на 5 ГГц WPA2 з rekey 10 с —
+360/360 пакетів, `eapol_tx`=`eapol_rx`=45, `dropped`=0.
 
 ## Ще не зроблено (RT5392L)
 
