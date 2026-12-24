@@ -234,6 +234,99 @@ static void send_data(const unsigned char *sa, const unsigned char *da, unsigned
 	inic_ap_rx(&ap, f, n + pllen);
 }
 
+static void send_dhcp_frame(const unsigned char *sa, const unsigned char *da,
+			    const void *pl, unsigned int pllen)
+{
+	unsigned char f[512];
+	unsigned int n = 24;
+
+	memset(f, 0, sizeof(f));
+	f[0] = 0x08;
+	f[1] = 0x01; /* ToDS */
+	memcpy(f + 4, AP_MAC, 6);
+	memcpy(f + 10, sa, 6);
+	memcpy(f + 16, da, 6);
+	f[n++] = 0xaa;
+	f[n++] = 0xaa;
+	f[n++] = 0x03;
+	f[n++] = 0;
+	f[n++] = 0;
+	f[n++] = 0;
+	f[n++] = 0x08;
+	f[n++] = 0x00;
+	memcpy(f + n, pl, pllen);
+	inic_ap_rx(&ap, f, n + pllen);
+}
+
+static unsigned int mk_dhcp(unsigned char *b, unsigned char msgtype,
+			    const unsigned char *xid, int request)
+{
+	unsigned char *dh = b + 28, *o;
+
+	memset(b, 0, 328);
+	b[0] = 0x45;
+	b[2] = 328 >> 8;
+	b[3] = 328 & 0xff;
+	b[8] = 64;
+	b[9] = 17;
+	b[16] = b[17] = b[18] = b[19] = 255;
+	b[20] = 0; b[21] = 68; b[22] = 0; b[23] = 67;
+	b[24] = (8 + 300) >> 8; b[25] = (8 + 300) & 0xff;
+	dh[0] = 1;
+	dh[1] = 1;
+	dh[2] = 6;
+	memcpy(dh + 4, xid, 4);
+	dh[10] = 0x80; /* broadcast flag */
+	memcpy(dh + 28, STA_A, 6);
+	dh[236] = 0x63; dh[237] = 0x82; dh[238] = 0x53; dh[239] = 0x63;
+	o = dh + 240;
+	*o++ = 53; *o++ = 1; *o++ = msgtype;
+	if (request) {
+		*o++ = 50; *o++ = 4; *o++ = 192; *o++ = 168; *o++ = 4; *o++ = 10;
+		*o++ = 54; *o++ = 4; *o++ = 192; *o++ = 168; *o++ = 4; *o++ = 1;
+	}
+	*o++ = 255;
+	return 328;
+}
+
+static void test_dhcp_server(void)
+{
+	unsigned char p[512];
+	const unsigned char xid[4] = { 0x12, 0x34, 0x56, 0x78 };
+	unsigned int n, ipoff, dhoff, o;
+
+	start_ap(6, 0);
+	join(STA_A);
+	n = mk_dhcp(p, 1, xid, 0); /* DISCOVER */
+	send_dhcp_frame(STA_A, BCAST, p, n);
+	CHECK(ntx == 1 && host_count == 0);
+	CHECK(txq[0].f[0] == 0x08 && txq[0].f[1] == 0x02);
+	CHECK(memcmp(txq[0].f + 4, BCAST, 6) == 0);
+	ipoff = 24 + 8;
+	dhoff = ipoff + 20 + 8;
+	CHECK(txq[0].f[ipoff] == 0x45 && txq[0].f[ipoff + 9] == 17);
+	CHECK(memcmp(txq[0].f + ipoff + 16, BCAST, 4) == 0);
+	CHECK(memcmp(txq[0].f + dhoff + 4, xid, 4) == 0);
+	CHECK(txq[0].f[dhoff] == 2); /* BOOTREPLY */
+	CHECK(txq[0].f[dhoff + 16] == 192 && txq[0].f[dhoff + 17] == 168 &&
+	      txq[0].f[dhoff + 18] == 4 && txq[0].f[dhoff + 19] == 10);
+	CHECK(txq[0].f[dhoff + 240] == 53 && txq[0].f[dhoff + 241] == 1 &&
+	      txq[0].f[dhoff + 242] == 2);
+
+	n = mk_dhcp(p, 3, xid, 1); /* REQUEST */
+	send_dhcp_frame(STA_A, BCAST, p, n);
+	CHECK(ntx == 2 && host_count == 0);
+	CHECK(txq[1].f[dhoff + 240] == 53 && txq[1].f[dhoff + 242] == 5);
+	for (o = dhoff + 240; o < dhoff + 300; o++) {
+		if (txq[1].f[o] == 54) {
+			CHECK(txq[1].f[o + 2] == 192 && txq[1].f[o + 3] == 168 &&
+			      txq[1].f[o + 4] == 4 && txq[1].f[o + 5] == 1);
+			break;
+		}
+	}
+	CHECK(o < dhoff + 300);
+}
+
 static const unsigned char *find_ie(const unsigned char *p, unsigned int len,
 				    unsigned char id, unsigned char *l)
 {
@@ -863,6 +956,7 @@ int main(void)
 	test_relay();
 	test_disconnect_and_table();
 	test_status_layout();
+	test_dhcp_server();
 	test_power_save();
 	test_dtim_group();
 	test_timeout();

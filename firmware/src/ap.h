@@ -11,8 +11,9 @@
  * raw 802.11 frames through struct inic_ap_ops, so it can be tested on a
  * host. Supported: open system authentication, association, probe
  * responses, hardware beacons, data bridging between 802.11 and Ethernet,
- * power-save buffering (TIM + PS-Poll), DTIM buffering of group traffic
- * and station inactivity timeouts.
+ * power-save buffering (TIM + PS-Poll), DTIM buffering of group traffic,
+ * station inactivity timeouts and a minimal DHCPv4 server for stations
+ * (192.168.4.1/24, leases 192.168.4.10..17).
  * Not supported: encryption (WPA/WEP), HT/VHT.
  */
 

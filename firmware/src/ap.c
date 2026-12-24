@@ -56,6 +56,13 @@ static const inic_u8 rates_a[] = { 0x8c, 0x12, 0x98, 0x24,
 
 static const inic_u8 bcast_addr[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 
+/* Minimal DHCPv4 server: fixed /24 for stations attached to this BSS. */
+#define INIC_AP_DHCP_BOOTP_LEN 240u
+#define INIC_AP_DHCP_REPLY_LEN 300u
+static const inic_u8 dhcp_server_ip[4] = { 192, 168, 4, 1 };
+static const inic_u8 dhcp_netmask[4] = { 255, 255, 255, 0 };
+static inic_u8 dhcp_tx[14 + 20 + 8 + INIC_AP_DHCP_REPLY_LEN];
+
 static inic_u8 tx_scratch[INIC_AP_FRAME_MAX];
 static inic_u8 beacon_scratch[INIC_AP_FRAME_MAX];
 static inic_u8 eth_scratch[INIC_AP_DATA_MAX];
@@ -609,6 +616,173 @@ static inic_u32 be16(const inic_u8 *p)
 	return ((inic_u32)p[0] << 8) | p[1];
 }
 
+static void put_be16(inic_u8 *p, inic_u32 v)
+{
+	p[0] = (inic_u8)(v >> 8);
+	p[1] = (inic_u8)v;
+}
+
+static void put_be32(inic_u8 *p, inic_u32 v)
+{
+	p[0] = (inic_u8)(v >> 24);
+	p[1] = (inic_u8)(v >> 16);
+	p[2] = (inic_u8)(v >> 8);
+	p[3] = (inic_u8)v;
+}
+
+static inic_u32 ip_csum(const inic_u8 *p, inic_u32 len)
+{
+	inic_u32 sum = 0;
+
+	while (len > 1) {
+		sum += be16(p);
+		p += 2;
+		len -= 2;
+	}
+	if (len)
+		sum += (inic_u32)p[0] << 8;
+	while (sum >> 16)
+		sum = (sum & 0xffffu) + (sum >> 16);
+	return (~sum) & 0xffffu;
+}
+
+/*
+ * Handle DHCP DISCOVER/REQUEST from an associated station. Returns 1 if
+ * the frame was a DHCP message for this server and a reply was built.
+ */
+static int ap_dhcp_rx(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
+{
+	const inic_u8 *ip, *udp, *req_dh, *opts, *end;
+	struct inic_ap_sta *s;
+	inic_u32 ihl, udplen, optlen, msgtype = 0, idx, offered;
+	inic_u8 reply_type, *e, *p, *rep, *rep_udp, offered_ip[4];
+	int bcast, has_req_ip = 0;
+	inic_u8 req_ip[4];
+
+	if (len < 14 + 20 + 8 + INIC_AP_DHCP_BOOTP_LEN)
+		return 0;
+	if (eth[12] != 0x08 || eth[13] != 0x00)
+		return 0;
+	ip = eth + 14;
+	if ((ip[0] >> 4) != 4 || ip[9] != 17)
+		return 0;
+	ihl = (inic_u32)(ip[0] & 0x0f) * 4u;
+	if (ihl < 20 || ihl > 60 ||
+	    len < 14 + ihl + 8 + INIC_AP_DHCP_BOOTP_LEN)
+		return 0;
+	udp = ip + ihl;
+	if (be16(udp) != 68 || be16(udp + 2) != 67)
+		return 0;
+	udplen = be16(udp + 4);
+	if (udplen < 8 + INIC_AP_DHCP_BOOTP_LEN ||
+	    14 + ihl + udplen > len)
+		return 0;
+	req_dh = udp + 8;
+	if (req_dh[0] != 1 || req_dh[1] != 1 || req_dh[2] != 6)
+		return 0;
+	if (req_dh[236] != 0x63 || req_dh[237] != 0x82 ||
+	    req_dh[238] != 0x53 || req_dh[239] != 0x63)
+		return 0;
+
+	opts = req_dh + INIC_AP_DHCP_BOOTP_LEN;
+	optlen = udplen - 8 - INIC_AP_DHCP_BOOTP_LEN;
+	end = opts + optlen;
+	while (opts + 2 <= end) {
+		inic_u8 code = opts[0], olen;
+
+		if (code == 0) {
+			opts++;
+			continue;
+		}
+		if (code == 255)
+			break;
+		olen = opts[1];
+		if (opts + 2 + olen > end)
+			break;
+		if (code == 53 && olen == 1)
+			msgtype = opts[2];
+		else if (code == 54 && olen == 4) {
+			if (inic_memcmp(opts + 2, dhcp_server_ip, 4))
+				return 0;
+		} else if (code == 50 && olen == 4) {
+			inic_memcpy(req_ip, opts + 2, 4);
+			has_req_ip = 1;
+		}
+		opts += 2 + olen;
+	}
+
+	if (msgtype == 1)
+		reply_type = 2; /* OFFER */
+	else if (msgtype == 3)
+		reply_type = 5; /* ACK */
+	else
+		return 0;
+
+	s = sta_find(ap, eth + 6);
+	if (!s || s->state != INIC_AP_STA_ASSOC)
+		return 0;
+	idx = (inic_u32)(s - ap->sta);
+	offered = 10u + idx;
+	offered_ip[0] = 192;
+	offered_ip[1] = 168;
+	offered_ip[2] = 4;
+	offered_ip[3] = (inic_u8)offered;
+	if (msgtype == 3 && has_req_ip && inic_memcmp(req_ip, offered_ip, 4))
+		return 0;
+
+	bcast = (be16(req_dh + 10) & 0x8000u) != 0;
+	e = dhcp_tx;
+	if (bcast)
+		inic_memcpy(e, bcast_addr, 6);
+	else
+		inic_memcpy(e, s->mac, 6);
+	inic_memcpy(e + 6, ap->mac, 6);
+	e[12] = 0x08;
+	e[13] = 0x00;
+
+	p = e + 14;
+	inic_memset(p, 0, 20 + 8 + INIC_AP_DHCP_REPLY_LEN);
+	p[0] = 0x45;
+	put_be16(p + 2, 20 + 8 + INIC_AP_DHCP_REPLY_LEN);
+	p[8] = 64;
+	p[9] = 17;
+	inic_memcpy(p + 12, dhcp_server_ip, 4);
+	if (bcast) {
+		p[16] = 255; p[17] = 255; p[18] = 255; p[19] = 255;
+	} else {
+		inic_memcpy(p + 16, offered_ip, 4);
+	}
+	put_be16(p + 10, (inic_u16)ip_csum(p, 20));
+
+	rep_udp = p + 20;
+	put_be16(rep_udp + 0, 67);
+	put_be16(rep_udp + 2, 68);
+	put_be16(rep_udp + 4, 8 + INIC_AP_DHCP_REPLY_LEN);
+
+	rep = rep_udp + 8;
+	rep[0] = 2; /* BOOTREPLY */
+	rep[1] = 1;
+	rep[2] = 6;
+	inic_memcpy(rep + 4, req_dh + 4, 4); /* xid */
+	put_be16(rep + 10, be16(req_dh + 10)); /* flags */
+	inic_memcpy(rep + 16, offered_ip, 4); /* yiaddr */
+	inic_memcpy(rep + 20, dhcp_server_ip, 4); /* siaddr */
+	inic_memcpy(rep + 28, s->mac, 6); /* chaddr */
+	rep[236] = 0x63; rep[237] = 0x82; rep[238] = 0x53; rep[239] = 0x63;
+
+	p = rep + INIC_AP_DHCP_BOOTP_LEN;
+	*p++ = 53; *p++ = 1; *p++ = reply_type;
+	*p++ = 54; *p++ = 4; inic_memcpy(p, dhcp_server_ip, 4); p += 4;
+	*p++ = 51; *p++ = 4; put_be32(p, 3600); p += 4;
+	*p++ = 1; *p++ = 4; inic_memcpy(p, dhcp_netmask, 4); p += 4;
+	*p++ = 3; *p++ = 4; inic_memcpy(p, dhcp_server_ip, 4); p += 4;
+	*p++ = 6; *p++ = 4; inic_memcpy(p, dhcp_server_ip, 4); p += 4;
+	*p++ = 255;
+
+	inic_ap_tx_eth(ap, dhcp_tx, 14 + 20 + 8 + INIC_AP_DHCP_REPLY_LEN);
+	return 1;
+}
+
 int inic_ap_tx_eth(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
 {
 	const inic_u8 *dst;
@@ -757,6 +931,8 @@ static void rx_data(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
 	eth_scratch[13] = p[7];
 	inic_memcpy(eth_scratch + 14, p + LLC_SNAP_LEN, plen);
 	ap->rx_data++;
+	if (ap_dhcp_rx(ap, eth_scratch, elen))
+		return;
 
 	if (!is_group(da)) {
 		struct inic_ap_sta *d = sta_find(ap, da);
