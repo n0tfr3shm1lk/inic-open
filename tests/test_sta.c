@@ -316,6 +316,22 @@ static void put_be16(unsigned char *p, unsigned int v)
 	p[1] = (unsigned char)v;
 }
 
+static unsigned int csum16(const unsigned char *p, unsigned int len)
+{
+	unsigned int sum = 0;
+
+	while (len > 1) {
+		sum += ((unsigned int)p[0] << 8) | p[1];
+		p += 2;
+		len -= 2;
+	}
+	if (len)
+		sum += (unsigned int)p[0] << 8;
+	while (sum >> 16)
+		sum = (sum & 0xffff) + (sum >> 16);
+	return (~sum) & 0xffff;
+}
+
 /* Build an unprotected FromDS data frame with an EAPOL-Key body. */
 static unsigned int make_eapol_rx(unsigned char *b, unsigned int key_info,
 				  const unsigned char replay[8],
@@ -896,6 +912,72 @@ static int run_dhcp(void)
 	    sent[5][32 + 24] != 192 || sent[5][32 + 25] != 168 ||
 	    sent[5][32 + 26] != 178 || sent[5][32 + 27] != 1)
 		return 98;
+	/* ICMP echo request for the leased IP gets an echo reply. */
+	{
+		unsigned char *q, *ic, *rip, *ric;
+
+		memset(eth, 0, 58);
+		memcpy(eth, sta_mac, 6);
+		memcpy(eth + 6, peer_mac, 6);
+		eth[12] = 0x08;
+		eth[13] = 0x00;
+		q = eth + 14;
+		q[0] = 0x45;
+		put_be16(q + 2, 44);
+		q[8] = 64;
+		q[9] = 1;
+		q[12] = 192; q[13] = 168; q[14] = 178; q[15] = 1;
+		memcpy(q + 16, offer_ip, 4);
+		ic = q + 20;
+		ic[0] = 8;
+		ic[1] = 0;
+		ic[4] = 0x12;
+		ic[5] = 0x34;
+		ic[6] = 0;
+		ic[7] = 1;
+		memset(ic + 8, 0x55, 16);
+		put_be16(ic + 2, csum16(ic, 24));
+		n = wrap_fromds(f, eth, 58);
+		inic_sta_rx(&st, f, n);
+		if (nsent != 7 || sent_len[6] != 32 + 44 ||
+		    sent[6][30] != 0x08 || sent[6][31] != 0x00)
+			return 99;
+		rip = sent[6] + 32;
+		ric = rip + 20;
+		if (rip[9] != 1 || memcmp(rip + 12, offer_ip, 4) != 0 ||
+		    rip[16] != 192 || rip[19] != 1 ||
+		    ric[0] != 0 || ric[1] != 0 ||
+		    csum16(ric, 24) != 0 ||
+		    memcmp(ric + 8, ic + 8, 16) != 0)
+			return 100;
+	}
+	/* Lease timer: at T1 the client sends a renew request (ciaddr set). */
+	{
+		st.dhcp_lease = 4;
+		st.dhcp_age_s = 0;
+		st.dhcp_accum_us = 0;
+		st.dhcp_last_tick_us = 0;
+		st.last_beacon_us = 1000000;
+		inic_sta_tick(&st, 1000000);
+		if (nsent != 7 || st.dhcp_state != INIC_STA_DHCP_BOUND)
+			return 101;
+		inic_sta_tick(&st, 2000000);
+		if (nsent != 8 || st.dhcp_state != INIC_STA_DHCP_RENEW ||
+		    st.dhcp_tx != 3)
+			return 102;
+		if (memcmp(sent[7] + 32 + 12, offer_ip, 4) != 0 ||
+		    memcmp(sent[7] + 32 + 28 + 12, offer_ip, 4) != 0 ||
+		    sent[7][32 + 28 + 240] != 53 ||
+		    sent[7][32 + 28 + 242] != 3 ||
+		    sent[7][32 + 28 + 243] != 61)
+			return 103;
+		make_dhcp_reply_eth(eth, 5, st.dhcp_xid, offer_ip, srv);
+		n = wrap_fromds(f, eth, 342);
+		inic_sta_rx(&st, f, n);
+		if (st.dhcp_state != INIC_STA_DHCP_BOUND || nsent != 8 ||
+		    st.dhcp_age_s != 0 || st.dhcp_rx != 3)
+			return 104;
+	}
 	printf("test_dhcp: ok\n");
 	return 0;
 }

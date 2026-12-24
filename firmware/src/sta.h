@@ -88,6 +88,9 @@ struct inic_sta {
 	inic_u8 dhcp_dns[4];
 	inic_u32 dhcp_xid;
 	inic_u32 dhcp_last_us;
+	inic_u32 dhcp_last_tick_us;
+	inic_u32 dhcp_age_s;
+	inic_u32 dhcp_accum_us;
 	inic_u32 dhcp_lease;
 	inic_u32 dhcp_tx;
 	inic_u32 dhcp_rx;

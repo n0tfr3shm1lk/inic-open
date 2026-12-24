@@ -52,6 +52,7 @@ static void dhcp_tick(struct inic_sta *st, inic_u32 now_us);
 static void dhcp_link_up(struct inic_sta *st);
 static void dhcp_reset(struct inic_sta *st);
 static void sta_net_rx(struct inic_sta *st, const inic_u8 *eth, inic_u32 len);
+static void icmp_reply(struct inic_sta *st, const inic_u8 *eth, inic_u32 len);
 
 static int is_group(const inic_u8 *a)
 {
@@ -1075,7 +1076,8 @@ static inic_u32 get_be32(const inic_u8 *p)
 }
 
 static void dhcp_tx(struct inic_sta *st, inic_u8 msgtype,
-		    const inic_u8 *req_ip, const inic_u8 *server_ip)
+		    const inic_u8 *req_ip, const inic_u8 *server_ip,
+		    const inic_u8 *ciaddr)
 {
 	static inic_u8 eth[14 + 20 + 8 + DHCP_TOTAL_LEN];
 	static const inic_u8 bcast_ip[4] = { 255, 255, 255, 255 };
@@ -1094,7 +1096,9 @@ static void dhcp_tx(struct inic_sta *st, inic_u8 msgtype,
 	put_be16(ip + 2, 20 + 8 + DHCP_TOTAL_LEN);
 	ip[8] = 64;
 	ip[9] = 17;
-	/* 0.0.0.0 -> 255.255.255.255 */
+	/* 0.0.0.0 (or ciaddr for renew) -> 255.255.255.255 */
+	if (ciaddr)
+		inic_memcpy(ip + 12, ciaddr, 4);
 	inic_memcpy(ip + 16, bcast_ip, 4);
 	put_be16(ip + 10, csum_finish(csum_add(ip, 20, 0)));
 
@@ -1106,6 +1110,8 @@ static void dhcp_tx(struct inic_sta *st, inic_u8 msgtype,
 	dh[2] = 6; /* MAC length */
 	put_be32(dh + 4, st->dhcp_xid);
 	put_be16(dh + 10, 0x8000); /* broadcast reply */
+	if (ciaddr)
+		inic_memcpy(dh + 12, ciaddr, 4); /* ciaddr for renew */
 	inic_memcpy(dh + 28, st->mac, 6); /* chaddr */
 	dh[236] = 0x63;
 	dh[237] = 0x82;
@@ -1145,13 +1151,21 @@ static void dhcp_discover(struct inic_sta *st)
 		st->dhcp_xid = 1;
 	st->dhcp_state = INIC_STA_DHCP_SELECT;
 	inic_memset(st->dhcp_offer, 0, 4);
-	dhcp_tx(st, 1, (const inic_u8 *)0, (const inic_u8 *)0);
+	dhcp_tx(st, 1, (const inic_u8 *)0, (const inic_u8 *)0,
+		(const inic_u8 *)0);
 }
 
 static void dhcp_request(struct inic_sta *st)
 {
 	st->dhcp_state = INIC_STA_DHCP_REQUEST;
-	dhcp_tx(st, 3, st->dhcp_offer, st->dhcp_server);
+	dhcp_tx(st, 3, st->dhcp_offer, st->dhcp_server,
+		(const inic_u8 *)0);
+}
+
+static void dhcp_renew(struct inic_sta *st)
+{
+	st->dhcp_state = INIC_STA_DHCP_RENEW;
+	dhcp_tx(st, 3, (const inic_u8 *)0, (const inic_u8 *)0, st->dhcp_ip);
 }
 
 static void dhcp_reset(struct inic_sta *st)
@@ -1164,7 +1178,10 @@ static void dhcp_reset(struct inic_sta *st)
 	inic_memset(st->dhcp_gw, 0, 4);
 	inic_memset(st->dhcp_dns, 0, 4);
 	st->dhcp_lease = 0;
+	st->dhcp_age_s = 0;
+	st->dhcp_accum_us = 0;
 	st->dhcp_last_us = st->now_us;
+	st->dhcp_last_tick_us = st->now_us;
 }
 
 static void dhcp_link_up(struct inic_sta *st)
@@ -1176,10 +1193,51 @@ static void dhcp_link_up(struct inic_sta *st)
 
 static void dhcp_tick(struct inic_sta *st, inic_u32 now_us)
 {
-	if (!st->dhcp_enable || !st->running ||
-	    st->state != INIC_STA_STATE_CONNECTED ||
+	inic_u32 delta, t1;
+
+	if (!st->running || !st->dhcp_enable) {
+		st->dhcp_last_tick_us = now_us;
+		return;
+	}
+	delta = (inic_u32)(now_us - st->dhcp_last_tick_us);
+	st->dhcp_last_tick_us = now_us;
+	if (st->state != INIC_STA_STATE_CONNECTED ||
 	    (st->wpa && st->wpa_state != INIC_STA_WPA_READY))
 		return;
+	if (st->dhcp_state == INIC_STA_DHCP_BOUND ||
+	    st->dhcp_state == INIC_STA_DHCP_RENEW) {
+		while (delta >= 1000000u) {
+			delta -= 1000000u;
+			st->dhcp_age_s++;
+		}
+		st->dhcp_accum_us += delta;
+		if (st->dhcp_accum_us >= 1000000u) {
+			st->dhcp_accum_us -= 1000000u;
+			st->dhcp_age_s++;
+		}
+	}
+	if (st->dhcp_state == INIC_STA_DHCP_BOUND) {
+		if (!st->dhcp_lease)
+			return;
+		t1 = st->dhcp_lease / 2u;
+		if (!t1)
+			t1 = 1;
+		if (st->dhcp_age_s >= t1)
+			dhcp_renew(st);
+		return;
+	}
+	if (st->dhcp_state == INIC_STA_DHCP_RENEW) {
+		if (st->dhcp_lease && st->dhcp_age_s >= st->dhcp_lease) {
+			dhcp_discover(st);
+			return;
+		}
+		if ((inic_u32)(now_us - st->dhcp_last_us) >=
+		    INIC_STA_DHCP_RETRY_US) {
+			st->dhcp_retry++;
+			dhcp_renew(st);
+		}
+		return;
+	}
 	if (st->dhcp_state != INIC_STA_DHCP_SELECT &&
 	    st->dhcp_state != INIC_STA_DHCP_REQUEST)
 		return;
@@ -1217,6 +1275,53 @@ static void arp_reply(struct inic_sta *st, const inic_u8 *eth, inic_u32 len)
 	inic_memcpy(r + 32, a + 8, 6);
 	inic_memcpy(r + 38, a + 14, 4);
 	inic_sta_tx_eth(st, r, sizeof(r));
+}
+
+static void icmp_reply(struct inic_sta *st, const inic_u8 *eth, inic_u32 len)
+{
+	const inic_u8 *ip = eth + 14, *icmp;
+	static inic_u8 r[INIC_AP_DATA_MAX];
+	inic_u8 *oip = r + 14, *oicmp;
+	inic_u32 ihl, tot, ilen;
+
+	if (st->dhcp_state != INIC_STA_DHCP_BOUND || len < 14 + 20)
+		return;
+	if ((ip[0] >> 4) != 4)
+		return;
+	ihl = (inic_u32)(ip[0] & 0x0f) * 4u;
+	if (ihl < 20 || len < 14 + ihl + 8 || ip[9] != 1)
+		return;
+	tot = get_be16(ip + 2);
+	if (tot < ihl + 8 || 14 + tot > len)
+		return;
+	if (inic_memcmp(ip + 16, st->dhcp_ip, 4) != 0)
+		return;
+	icmp = ip + ihl;
+	if (icmp[0] != 8 || icmp[1] != 0)
+		return;
+	ilen = tot - ihl;
+	if (14 + 20 + ilen > sizeof(r))
+		return;
+	inic_memcpy(r, eth + 6, 6);
+	inic_memcpy(r + 6, st->mac, 6);
+	r[12] = 0x08;
+	r[13] = 0x00;
+	inic_memset(oip, 0, 20);
+	oip[0] = 0x45;
+	put_be16(oip + 2, 20 + ilen);
+	oip[8] = 64;
+	oip[9] = 1;
+	inic_memcpy(oip + 12, st->dhcp_ip, 4);
+	inic_memcpy(oip + 16, ip + 12, 4);
+	put_be16(oip + 10, csum_finish(csum_add(oip, 20, 0)));
+	oicmp = oip + 20;
+	inic_memcpy(oicmp, icmp, ilen);
+	oicmp[0] = 0; /* echo reply */
+	oicmp[1] = 0;
+	oicmp[2] = 0;
+	oicmp[3] = 0;
+	put_be16(oicmp + 2, csum_finish(csum_add(oicmp, ilen, 0)));
+	inic_sta_tx_eth(st, r, 14 + 20 + ilen);
 }
 
 static void dhcp_rx(struct inic_sta *st, const inic_u8 *eth, inic_u32 len)
@@ -1305,7 +1410,8 @@ static void dhcp_rx(struct inic_sta *st, const inic_u8 *eth, inic_u32 len)
 		dhcp_request(st);
 	} else if (mtype == 5 &&
 		   (st->dhcp_state == INIC_STA_DHCP_REQUEST ||
-		    st->dhcp_state == INIC_STA_DHCP_BOUND)) {
+		    st->dhcp_state == INIC_STA_DHCP_BOUND ||
+		    st->dhcp_state == INIC_STA_DHCP_RENEW)) {
 		if (!(dh[16] | dh[17] | dh[18] | dh[19]))
 			return;
 		inic_memcpy(st->dhcp_ip, dh + 16, 4);
@@ -1321,12 +1427,17 @@ static void dhcp_rx(struct inic_sta *st, const inic_u8 *eth, inic_u32 len)
 			inic_memcpy(st->dhcp_gw, ip + 12, 4);
 		if (got_dns)
 			inic_memcpy(st->dhcp_dns, dns, 4);
-		st->dhcp_lease = lease;
+		if (lease)
+			st->dhcp_lease = lease;
 		st->dhcp_state = INIC_STA_DHCP_BOUND;
+		st->dhcp_age_s = 0;
+		st->dhcp_accum_us = 0;
+		st->dhcp_last_tick_us = st->now_us;
 		st->dhcp_rx++;
 	} else if (mtype == 6 &&
 		   (st->dhcp_state == INIC_STA_DHCP_REQUEST ||
-		    st->dhcp_state == INIC_STA_DHCP_SELECT)) {
+		    st->dhcp_state == INIC_STA_DHCP_SELECT ||
+		    st->dhcp_state == INIC_STA_DHCP_RENEW)) {
 		st->dhcp_rx++;
 		dhcp_discover(st);
 	}
@@ -1336,10 +1447,13 @@ static void sta_net_rx(struct inic_sta *st, const inic_u8 *eth, inic_u32 len)
 {
 	if (len < 14)
 		return;
-	if (eth[12] == 0x08 && eth[13] == 0x06)
+	if (eth[12] == 0x08 && eth[13] == 0x06) {
 		arp_reply(st, eth, len);
-	else if (eth[12] == 0x08 && eth[13] == 0x00 && st->dhcp_enable)
-		dhcp_rx(st, eth, len);
+	} else if (eth[12] == 0x08 && eth[13] == 0x00) {
+		if (st->dhcp_enable)
+			dhcp_rx(st, eth, len);
+		icmp_reply(st, eth, len);
+	}
 }
 
 inic_u32 inic_sta_status(const struct inic_sta *st, inic_u8 *out, inic_u32 max)

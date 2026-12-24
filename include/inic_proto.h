@@ -308,6 +308,7 @@ struct inic_ap_sta_info {
 #define INIC_STA_DHCP_SELECT      1u /* DHCPDISCOVER sent */
 #define INIC_STA_DHCP_REQUEST     2u /* DHCPREQUEST sent */
 #define INIC_STA_DHCP_BOUND       3u /* lease installed */
+#define INIC_STA_DHCP_RENEW       4u /* lease renew/rebind started */
 
 struct inic_sta_start_req {
 	inic_u32 channel;

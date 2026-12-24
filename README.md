@@ -40,11 +40,13 @@ EasyBox 904 xDSL) і нового драйвера для неї.
 - мінімальний 802.11 клієнт (STA) (`firmware/src/sta.c`): Open System
   auth, асоціація, дані ToDS/FromDS, відкрита мережа або WPA2-PSK (CCMP) з
   софтовим handshake і шифруванням (`firmware/src/crypto.c`); повідомлення
-  `STA_*` і команди `inicctl sta-*`, плюс мінімальний DHCP-клієнт і ARP-
-  відповідач для отриманої адреси (дивись `docs/protocol.md`, поля
+  `STA_*` і команди `inicctl sta-*`, плюс мінімальний DHCP-клієнт
+  (discover/request/ack, renew на T1) та ARP/ICMP-відповідачі для
+  отриманої адреси (дивись `docs/protocol.md`, поля
   `dhcp_state/ip/mask/gw/dns` у `inic_sta_status_hdr`). Перевірено на
   EasyBox: 2.4 ГГц проти AP ноутбука, 5 ГГц проти FRITZ!Box 5690 MX
-  (WPA2-PSK/CCMP, group rekey, DHCP 192.168.178.x, ARP-відповідь).
+  (WPA2-PSK/CCMP, group rekey, DHCP 192.168.178.x, ARP/ICMP і ping через
+  `inicsta0`).
   Якщо 2 с немає beacon, STA скидає з'єднання, зберігає BSSID і шукає цю
   точку доступу на каналах діапазону; знайшовши, підключається сама.
   Шифрування для AP поки що немає.
