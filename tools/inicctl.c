@@ -252,7 +252,11 @@ static int read_frame(int fd, int timeout_ms)
 			st == INIC_STA_STATE_AUTH ? "auth" :
 			st == INIC_STA_STATE_ASSOC ? "assoc" :
 			st == INIC_STA_STATE_CONNECTED ? "connected" :
-			"idle";
+			st == INIC_STA_STATE_WPA ? "wpa" : "idle";
+		unsigned int ws = inic_get_le32(pay + 40);
+		const char *wname = ws == INIC_STA_WPA_WAIT_M1 ? "wait-m1" :
+			ws == INIC_STA_WPA_WAIT_M3 ? "wait-m3" :
+			ws == INIC_STA_WPA_READY ? "ready" : "off";
 
 		printf("  running: %u\n", inic_get_le32(pay + 0));
 		printf("  channel: %u\n", inic_get_le32(pay + 4));
@@ -262,6 +266,11 @@ static int read_frame(int fd, int timeout_ms)
 		printf("  rx_mgmt: %u  rx_data: %u  tx_data: %u  dropped: %u\n",
 		       inic_get_le32(pay + 20), inic_get_le32(pay + 24),
 		       inic_get_le32(pay + 28), inic_get_le32(pay + 32));
+		printf("  wpa: %u (%s)  eapol_tx: %u  eapol_rx: %u\n",
+		       inic_get_le32(pay + 36), wname, inic_get_le32(pay + 44),
+		       inic_get_le32(pay + 48));
+		printf("  last_status: %u  last_reason: 0x%08x\n",
+		       inic_get_le32(pay + 52), inic_get_le32(pay + 56));
 	} else if (type == INIC_MSG_STA_DATA && len == 4) {
 		printf("  status: %d\n", (int)inic_get_le32(pay));
 	} else if (type == INIC_MSG_STA_DATA && len >= 18) {
@@ -296,7 +305,7 @@ int main(int argc, char **argv)
 
 	if (argc < 2) {
 		fprintf(stderr,
-			"usage: %s ping [text] | hello | wifi [radio] | wifi-init [radio] | channel <n> [radio] | eeprom2 <file> | tx <hex> [rate] [flags] | rx [tries] | ap-start <ch> <ssid> [hidden] [tu] [radio0|radio1] | ap-stop [radio0|radio1] | ap-status [radio0|radio1] | ap-data [radio0|radio1] <hex_eth> | sta-start <ch> <ssid> [radio0|radio1] | sta-stop [radio0|radio1] | sta-status [radio0|radio1] | sta-data [radio0|radio1] <hex_eth> | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
+			"usage: %s ping [text] | hello | wifi [radio] | wifi-init [radio] | channel <n> [radio] | eeprom2 <file> | tx <hex> [rate] [flags] | rx [tries] | ap-start <ch> <ssid> [hidden] [tu] [radio0|radio1] | ap-stop [radio0|radio1] | ap-status [radio0|radio1] | ap-data [radio0|radio1] <hex_eth> | sta-start <ch> <ssid> [radio0|radio1] [passphrase] | sta-stop [radio0|radio1] | sta-status [radio0|radio1] | sta-data [radio0|radio1] <hex_eth> | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
 			argv[0]);
 		return 2;
 	}
@@ -675,11 +684,12 @@ int main(int argc, char **argv)
 	if (strcmp(cmd, "sta-start") == 0) {
 		unsigned long ch;
 		unsigned int radio = INIC_AP_RADIO_AUTO;
-		size_t slen;
-		int rc, given = 0;
+		size_t slen, plen = 0;
+		const char *pass = NULL;
+		int rc, given = 0, ai = 4;
 
 		if (argc < 4) {
-			fprintf(stderr, "usage: %s sta-start <channel> <ssid> [radio0|radio1]\n", argv[0]);
+			fprintf(stderr, "usage: %s sta-start <channel> <ssid> [radio0|radio1] [passphrase]\n", argv[0]);
 			close(fd);
 			return 2;
 		}
@@ -692,8 +702,28 @@ int main(int argc, char **argv)
 		}
 		if (argc >= 5) {
 			radio = ap_radio_arg(argv[4], &given);
-			if (!given) {
-				fprintf(stderr, "usage: %s sta-start <channel> <ssid> [radio0|radio1]\n", argv[0]);
+			if (given)
+				ai = 5;
+			else
+				pass = argv[4]; /* passphrase without an explicit radio */
+		}
+		if (pass && argc >= 6) {
+			fprintf(stderr, "usage: %s sta-start <channel> <ssid> [radio0|radio1] [passphrase]\n", argv[0]);
+			close(fd);
+			return 2;
+		}
+		if (argc > ai) {
+			pass = argv[ai];
+			if (argc > ai + 1) {
+				fprintf(stderr, "usage: %s sta-start <channel> <ssid> [radio0|radio1] [passphrase]\n", argv[0]);
+				close(fd);
+				return 2;
+			}
+		}
+		if (pass) {
+			plen = strlen(pass);
+			if (plen < 8 || plen > INIC_STA_PASS_MAX) {
+				fprintf(stderr, "passphrase must be 8..%u bytes\n", INIC_STA_PASS_MAX);
 				close(fd);
 				return 2;
 			}
@@ -704,6 +734,9 @@ int main(int argc, char **argv)
 		inic_put_le32(buf + 5, (unsigned int)slen);
 		memcpy(buf + 9, argv[3], slen);
 		inic_put_le32(buf + 41, radio);
+		inic_put_le32(buf + 45, (unsigned int)plen);
+		if (plen)
+			memcpy(buf + 49, pass, plen);
 		if (write(fd, buf, 1 + sizeof(struct inic_sta_start_req)) !=
 		    (ssize_t)(1 + sizeof(struct inic_sta_start_req))) {
 			perror("write");

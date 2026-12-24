@@ -277,7 +277,8 @@ struct inic_ap_sta_info {
 } __packed;
 
 /*
- * Station (client) mode: open network only, on the channel given by the host.
+ * Station (client) mode on the channel given by the host: an open network,
+ * or WPA2-PSK with CCMP when STA_START carries a passphrase.
  *
  * STA_START  req: struct inic_sta_start_req   rsp: struct inic_sta_start_rsp
  * STA_STOP   req: u32 radio (empty = all)    rsp: empty
@@ -291,13 +292,25 @@ struct inic_ap_sta_info {
 #define INIC_STA_STATE_SCAN      1u /* probe sent, waiting for beacon */
 #define INIC_STA_STATE_AUTH      2u /* auth sent, waiting for response */
 #define INIC_STA_STATE_ASSOC     3u /* assoc request sent */
-#define INIC_STA_STATE_CONNECTED 4u
+#define INIC_STA_STATE_CONNECTED 4u /* data path usable */
+#define INIC_STA_STATE_WPA       5u /* associated, WPA2 4-way handshake */
+
+#define INIC_STA_PASS_MAX        63u /* WPA2 passphrase: 8..63 bytes */
+
+/* wpa_state in inic_sta_status_hdr */
+#define INIC_STA_WPA_OFF         0u /* open network */
+#define INIC_STA_WPA_WAIT_M1     1u /* waiting for EAPOL-Key message 1 */
+#define INIC_STA_WPA_WAIT_M3     2u /* message 2 sent, waiting for 3 */
+#define INIC_STA_WPA_READY       3u /* PTK/GTK installed, data encrypted */
 
 struct inic_sta_start_req {
 	inic_u32 channel;
 	inic_u32 ssid_len;
 	inic_u8  ssid[INIC_AP_MAX_SSID];
 	inic_u32 radio; /* INIC_AP_RADIO_AUTO selects by channel */
+	/* Optional WPA2-PSK extension; requests without it are open. */
+	inic_u32 pass_len; /* 0 = open network, else 8..63 */
+	inic_u8  pass[64];
 } __packed;
 
 struct inic_sta_start_rsp {
@@ -315,6 +328,12 @@ struct inic_sta_status_hdr {
 	inic_u32 rx_data;
 	inic_u32 tx_data;
 	inic_u32 dropped;
+	inic_u32 wpa;       /* 1 when a passphrase was given */
+	inic_u32 wpa_state; /* INIC_STA_WPA_* */
+	inic_u32 eapol_tx;
+	inic_u32 eapol_rx;
+	inic_u32 last_status; /* last assoc response status */
+	inic_u32 last_reason; /* subtype<<24 | deauth reason */
 } __packed;
 
 struct inic_ap_status_hdr {

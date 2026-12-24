@@ -288,15 +288,17 @@ inicctl ap-stop                     # зупинити обидві AP
 
 ## Клієнт (STA)
 
-Прошивка містить мінімальний 802.11-клієнт (`firmware/src/sta.c`) для
-відкритої мережі: пошук BSS за каналом хоста (probe request і очікування
-beacon/probe response з потрібним SSID), Open System authentication,
-асоціація, дані ToDS/FromDS. Шар не звертається до регістрів напряму;
-host-тест — `tests/test_sta.c`.
+Прошивка містить мінімальний 802.11-клієнт (`firmware/src/sta.c`):
+пошук BSS за каналом хоста (probe request і очікування beacon/probe response
+з потрібним SSID), Open System authentication, асоціація, дані ToDS/FromDS.
+Клієнт працює з відкритою мережею, а якщо в `STA_START` є пароль — з
+WPA2-PSK (CCMP, лише unicast/груповий прийом; див. нижче). Шар не
+звертається до регістрів напряму; host-тести — `tests/test_sta.c` і
+`tests/test_crypto.c`.
 
 | Тип | Значення | Запит | Відповідь |
 |-----|----------|-------|-----------|
-| `STA_START`  | 22 | `inic_sta_start_req` (44 байти) | `inic_sta_start_rsp` |
+| `STA_START`  | 22 | `inic_sta_start_req` (44 або 112 байт) | `inic_sta_start_rsp` |
 | `STA_STOP`   | 23 | `u32 radio` (порожній = усі) | порожня |
 | `STA_STATUS` | 24 | `u32 radio` (порожній = поточний) | `inic_sta_status_hdr` |
 | `STA_DATA`   | 25 | `u32 radio` + Ethernet-кадр у повітря | `s32 status` |
@@ -307,20 +309,31 @@ struct inic_sta_start_req {     /* всі поля little-endian */
     u32 ssid_len;               /* 1..32 */
     u8  ssid[32];
     u32 radio;                  /* 0 = radio0, 1 = radio1, 0xffffffff = авто */
+    u32 pass_len;               /* 0 = відкрита мережа, інакше 8..63 */
+    u8  pass[64];               /* пароль WPA2-PSK; решта байтів нулі */
 };
 struct inic_sta_start_rsp { s32 status; u32 channel; u8 bssid[8]; };
 struct inic_sta_status_hdr {    /* зміщення: 0 running, 4 channel, 8 bssid[8], */
-    u32 running, channel;       /* 16 state, 20 rx_mgmt, 24 rx_data, */
-    u8  bssid[8];               /* 28 tx_data, 32 dropped */
+    u32 running, channel;       /* 16 state, 20 rx_mgmt, 24 rx_data, 28 tx_data, */
+    u8  bssid[8];               /* 32 dropped, 36 wpa, 40 wpa_state, */
     u32 state, rx_mgmt, rx_data, tx_data, dropped;
+    u32 wpa, wpa_state, eapol_tx, eapol_rx;
+    u32 last_status, last_reason; /* 52 status асоціації, 56 subtype<<24 | reason */
 };
 ```
 
-Стан: `1` scan, `2` auth, `3` assoc, `4` connected. `STA_START` сама
-викликає вибір каналу. Коди `status` для `STA_START`: `-2` неправильний
-параметр, `-3` канал відхилено радіо, `-4` немає операцій радіо, `-5` у
+Стан: `1` scan, `2` auth, `3` assoc, `4` connected, `5` wpa (асоціація є,
+іде 4-way handshake). Поля WPA: `wpa` = 1, якщо був пароль; `wpa_state`:
+`0` off (відкрита мережа), `1` wait-m1, `2` wait-m3, `3` ready (ключі
+встановлені; `state` стає `4`). `last_status` — код відповіді асоціації
+(0 = успіх), `last_reason` — останній deauth/disassoc: subtype у бітах
+24..31, reason у бітах 0..15. Значення `0xff000000` означає втрату beacon
+(таймаут), а не справжній deauth/disassoc. `STA_START` сама викликає вибір каналу. Коди
+`status` для `STA_START`: `-2` неправильний параметр (у т.ч. пароль не
+8..63 байт), `-3` канал відхилено радіо, `-4` немає операцій радіо, `-5` у
 прошивку ще не завантажено EEPROM (MAC). `STA_DATA`: `-1` клієнт не
-з'єднаний, `-2` некоректний кадр, `-4` помилка передачі.
+з'єднаний (або ще немає ключів), `-2` некоректний кадр, `-4` помилка
+передачі.
 
 Радіо вибирається так само, як для AP: `STA_START` — за каналом (1..14 ->
 radio1), решта команд — остання запущена STA (або перша запущена, або
@@ -334,26 +347,68 @@ AP на radio1 ch6, STA на radio0 ch6 до тієї ж мережі).
 приймається лише у стані connected.
 
 ```sh
-inicctl sta-start 6 open24 radio1    # підключитися до відкритої мережі на ch6
-inicctl sta-status radio1            # стан, BSSID, лічильники
-inicctl sta-data radio1 <hex_eth>    # Ethernet-кадр у повітря
-inicctl listen 10                    # вхідні STA_DATA для хоста
-inicctl sta-stop radio1              # зупинити клієнта
+inicctl sta-start 6 open24 radio1                  # відкрита мережа на ch6
+inicctl sta-start 6 wpa24 radio1 testpass24        # WPA2-PSK, пароль 8..63 байти
+inicctl sta-status radio1                          # стан, BSSID, лічильники
+inicctl sta-data radio1 <hex_eth>                  # Ethernet-кадр у повітря
+inicctl listen 10                                  # вхідні STA_DATA для хоста
+inicctl sta-stop radio1                            # зупинити клієнта
 ```
+
+### WPA2-PSK (CCMP)
+
+Пароль у `STA_START` (8..63 байти) вмикає WPA2-PSK. Криптографія — софтова,
+`firmware/src/crypto.c` (SHA-1, HMAC-SHA1, PBKDF2, PRF, AES-128, RFC 3394
+wrap/unwrap, CCMP M=8/L=2). Хід:
+
+1. `STA_START`: PMK = PBKDF2-SHA1(пароль, SSID, 4096, 32). На залізі це
+   займає близько 2 с (SHA-1 розгорнуто й зібрано з `-O2`).
+2. У probe/assoc запит додається RSN IE: group CCMP, pairwise CCMP, AKM PSK.
+3. Після асоціації (`state` = `5`, `wpa_state` = `1`) клієнт приймає
+   EAPOL-Key message 1, генерує SNonce, обчислює PTK = PRF-384(KCK, KEK,
+   TK), надсилає message 2 з RSN IE і MIC.
+4. Message 3: перевірка MIC і ANonce, розшифрування Key Data ключем KEK
+   (AES unwrap), витягання GTK із KDE (00-0f-ac:1), надсилання message 4,
+   встановлення ключів; `state` стає `4` (connected), `wpa_state` = `3`.
+5. Дані: TX — завжди pairwise CCMP (ToDS; для broadcast теж, бо addr1 —
+   BSSID), CCMP header + MIC; RX — pairwise для unicast, GTK для кадрів від
+   AP із груповою адресою; перевірка PN і MIC. Захищені кадри без ключів і
+   незахищені дані після встановлення ключів відкидаються (`dropped`).
+
+Відкрита мережа (без пароля, 44-байтний `STA_START`) працює як раніше.
+На залізі перевірено на 2.4 ГГц (RT5392L, канал 6) проти AP ноутбука
+(Intel 7265, WPA2-PSK/CCMP): connected, `wpa_state`=3, `eapol_tx`=2,
+`eapol_rx`=3, AP підтвердив `EAPOL-4WAY-HS-COMPLETED`; ARP і ICMP в обидва
+боки, `dropped`=0. 5 ГГц на залізі ще не перевірено.
+
+Втрата beacon: якщо від BSSID немає beacon довше 2 с (`state` connected
+або wpa), STA вважає зв'язок втраченим: переходить у `scan`, скидає ключі/PN,
+але **запам'ятовує BSSID** і починає пошук. У стані `scan` STA перебирає
+канали: на 2.4 ГГц це 1..13, на 5 ГГц — стандартний список (36..165); на
+кожному каналі стоїть 200 мс і шле probe request. Якщо BSSID відомий, STA
+приймає лише beacon/probe response від нього (той самий SSID); якщо ні —
+будь-який BSS з потрібним SSID. Знайшовши AP на іншому каналі, STA сама
+проходить auth, assoc і handshake заново вже на тому каналі. Так само після
+deauth/disassoc. Новий `STA_START` скидає збережений BSSID і починає скан з
+каналу хоста.
 
 ### Обмеження STA
 
-- Лише відкрита мережа: WEP/WPA/WPA2 не підтримуються, захищені кадри
-  (Protected bit) відкидаються.
-- Немає сканування інших каналів і вибору каналу: канал задає хост у
-  `STA_START`, пошук іде лише на ньому.
+- WPA2-PSK/CCMP для клієнта; WEP, TKIP, WPA3, PMF, 802.1X/EAP і груповий
+  rekey підтримується (group message 1/2 → новий GTK, message 2/2). PMK рахується один раз на
+  `STA_START`; ключі не перевстановлюються.
+- Немає фонового сканування у стані `connected`: перебір каналів іде лише
+  в `scan` (старт, втрата beacon, deauth/disassoc). Канал старту задає хост у
+  `STA_START`; 5-ГГц список каналів на залізі ще не перевірено.
 - Лише legacy-швидкості: management CCK 1 Мбіт/с (2.4 ГГц) або OFDM
   6 Мбіт/с (5 ГГц), дані CCK 11 Мбіт/с (rate 3) або OFDM 12 Мбіт/с
-  (rate 6), усе з ACK. Немає HT, QoS (QoS-кадри відкидаються) і power save
-  (клієнт ніколи не ставить PM-біт).
+  (rate 6), усе з ACK. Немає HT і power save (клієнт ніколи не ставить
+  PM-біт). Вхідні QoS Data кадри приймаються (поле QoS пропускається),
+  а передача завжди йде без QoS.
 - Повтори: probe/auth/assoc пересилаються кожні 250 мс, поки немає
-  відповіді. Для STA прошивка вмикає TSF (infra sync) як джерело часу,
-  бо в режимі клієнта він сам не тікає.
+  відповіді; поки чекаємо message 1, assoc пересилається повторно. Для
+  STA прошивка вмикає TSF (infra sync) як джерело часу, бо в режимі
+  клієнта він сам не тікає.
 
 ## Приклад обміну
 

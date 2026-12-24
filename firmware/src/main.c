@@ -265,7 +265,8 @@ static int ap_glue_tx_eth(int radio, const inic_u8 *eth, inic_u32 len)
 /* ---- station (client) glue ------------------------------------------- */
 
 static int sta_glue_start(int radio, inic_u32 channel, const inic_u8 *ssid,
-			  inic_u32 ssid_len, inic_u8 bssid[6])
+			  inic_u32 ssid_len, const inic_u8 *pass,
+			  inic_u32 pass_len, inic_u8 bssid[6])
 {
 	struct ap_port *p;
 	struct inic_sta *st;
@@ -294,6 +295,8 @@ static int sta_glue_start(int radio, inic_u32 channel, const inic_u8 *ssid,
 			return -5;
 	}
 	inic_sta_init(st, (p->radio == 1) ? &sta_ops1 : &sta_ops0, mac);
+	if (inic_sta_set_pass(st, pass, pass_len))
+		return -2;
 	if (p->radio == 1)
 		inic_wifi53_tsf_start();
 	else
@@ -382,8 +385,25 @@ static void ap_poll(void)
 			}
 			continue;
 		}
-		if (!p->ap.running)
+		if (!p->ap.running) {
+			/*
+			 * No AP and no station on this radio: free the RX ring
+			 * anyway. The ring is small (8 slots on RT5392) and
+			 * fills up fast when nothing consumes it; a full ring
+			 * stops RX, so a later STA_START/AP_START is deaf.
+			 */
+			for (budget = 0; budget < 8; budget++) {
+				int rc = (p->radio == 1) ?
+					inic_wifi53_rx(&rsp, p->rx_buf,
+						       sizeof(p->rx_buf)) :
+					inic_wifi_rx(&rsp, p->rx_buf,
+						     sizeof(p->rx_buf));
+
+				if (rc || rsp.status)
+					break;
+			}
 			continue;
+		}
 		inic_ap_tick(&p->ap, ap_port_time_us(p));
 		{
 			/*

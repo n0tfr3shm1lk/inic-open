@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "sta.h"
+#include "crypto.h"
 #include "util.h"
 
 static const unsigned char sta_mac[6] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
@@ -137,6 +138,35 @@ static unsigned int make_fromds(unsigned char *b, const unsigned char *sa)
 	return n + sizeof(payload);
 }
 
+static unsigned int make_fromds_qos(unsigned char *b, const unsigned char *sa)
+{
+	unsigned int n = 0;
+	unsigned char payload[20];
+
+	memset(payload, 0x5a, sizeof(payload));
+	memset(b, 0, 80);
+	b[0] = 0x88; /* QoS data */
+	b[1] = 0x02; /* FromDS */
+	memcpy(b + 4, sta_mac, 6);  /* DA */
+	memcpy(b + 10, ap_mac, 6);  /* BSSID */
+	memcpy(b + 16, sa, 6);      /* SA */
+	n = 24;
+	b[n++] = 0x00; /* QoS control: TID 0, normal ACK */
+	b[n++] = 0x00;
+	b[n++] = 0xaa;
+	b[n++] = 0xaa;
+	b[n++] = 0x03;
+	b[n++] = 0;
+	b[n++] = 0;
+	b[n++] = 0;
+	b[n++] = 0x08;
+	b[n++] = 0x00;
+	memcpy(b + n, payload, sizeof(payload));
+	return n + sizeof(payload);
+}
+
+static int run_wpa(void);
+
 int main(void)
 {
 	struct inic_sta st;
@@ -239,6 +269,15 @@ int main(void)
 	    to_host[14] != 0x5a || to_host[33] != 0x5a)
 		return 12;
 
+	/* QoS data from the AP: QoS control is skipped, payload is kept. */
+	n = make_fromds_qos(f, peer_mac);
+	to_host_len = 0;
+	inic_sta_rx(&st, f, n);
+	if (st.rx_data != 2 || st.dropped != 0 || to_host_len != 34 ||
+	    to_host[12] != 0x08 || to_host[13] != 0x00 ||
+	    to_host[14] != 0x5a || to_host[33] != 0x5a)
+		return 16;
+
 	/* Deauth from the AP: back to scan, probe again. */
 	memset(f, 0, 40);
 	f[0] = 0xc0; /* deauth */
@@ -259,6 +298,409 @@ int main(void)
 	if (st.running || st.state)
 		return 15;
 
-	printf("test_sta: ok\n");
+	return run_wpa();
+}
+
+/* ---- WPA2-PSK host test ---------------------------------------------- */
+
+static void put_be16(unsigned char *p, unsigned int v)
+{
+	p[0] = (unsigned char)(v >> 8);
+	p[1] = (unsigned char)v;
+}
+
+/* Build an unprotected FromDS data frame with an EAPOL-Key body. */
+static unsigned int make_eapol_rx(unsigned char *b, unsigned int key_info,
+				  const unsigned char replay[8],
+				  const unsigned char nonce[32],
+				  const unsigned char *kd,
+				  unsigned int kdlen)
+{
+	unsigned int n = 0;
+
+	memset(b, 0, 128 + 64);
+	b[0] = 0x08;
+	b[1] = 0x02; /* FromDS */
+	memcpy(b + 4, sta_mac, 6);
+	memcpy(b + 10, ap_mac, 6);
+	memcpy(b + 16, ap_mac, 6);
+	b[24] = 0xaa; b[25] = 0xaa; b[26] = 0x03;
+	b[27] = 0; b[28] = 0; b[29] = 0; b[30] = 0x88; b[31] = 0x8e;
+	n = 32;
+	b[n + 0] = 2; /* EAPOL version */
+	b[n + 1] = 3; /* EAPOL-Key */
+	put_be16(b + n + 2, 95 + kdlen);
+	b[n + 4] = 2; /* RSN */
+	put_be16(b + n + 5, key_info);
+	put_be16(b + n + 7, 0);
+	memcpy(b + n + 9, replay, 8);
+	memcpy(b + n + 17, nonce, 32);
+	put_be16(b + n + 97, kdlen);
+	if (kdlen)
+		memcpy(b + n + 99, kd, kdlen);
+	return n + 99 + kdlen;
+}
+
+static unsigned int wpa_pmk(const char *ssid, const char *pass,
+			    unsigned char pmk[32])
+{
+	inic_pbkdf2_sha1((const unsigned char *)pass, (unsigned int)strlen(pass),
+			 (const unsigned char *)ssid,
+			 (unsigned int)strlen(ssid), 4096, pmk);
+	return 0;
+}
+
+static void wpa_ptk(const unsigned char pmk[32], const unsigned char anonce[32],
+		    const unsigned char snonce[32], unsigned char ptk[48])
+{
+	unsigned char data[76];
+
+	memcpy(data, sta_mac, 6); /* min(AA, SA) = STA here */
+	memcpy(data + 6, ap_mac, 6);
+	if (memcmp(anonce, snonce, 32) <= 0) {
+		memcpy(data + 12, anonce, 32);
+		memcpy(data + 44, snonce, 32);
+	} else {
+		memcpy(data + 12, snonce, 32);
+		memcpy(data + 44, anonce, 32);
+	}
+	inic_sha1_prf(pmk, 32, "Pairwise key expansion", data, 76, ptk, 48);
+}
+
+/* AP builds a message with MIC (KCK from ptk). */
+static void wpa_mic(const unsigned char kck[16], unsigned char *p, unsigned int len)
+{
+	unsigned char h[20];
+
+	memset(p + 81, 0, 16);
+	inic_hmac_sha1(kck, 16, p, len, h);
+	memcpy(p + 81, h, 16);
+}
+
+static int run_wpa(void)
+{
+	struct inic_sta st;
+	unsigned char f[512], eth[128], gtk[16];
+	unsigned char anonce[32], ptk[48], wrapped[64];
+	unsigned char pn[6] = { 0, 0, 0, 0, 0, 1 };
+	unsigned int n, i;
+
+	for (i = 0; i < 32; i++)
+		anonce[i] = (unsigned char)(0x40 + i);
+	for (i = 0; i < 16; i++)
+		gtk[i] = (unsigned char)(0x90 + i);
+
+	inic_sta_init(&st, &ops, sta_mac);
+	if (inic_sta_set_pass(&st, (const unsigned char *)"short", 5) != -2)
+		return 50;
+	if (inic_sta_set_pass(&st, (const unsigned char *)"password", 8) != 0)
+		return 51;
+	nsent = 0;
+	if (inic_sta_start(&st, 6, (const unsigned char *)"wpa24", 5) != 0)
+		return 52;
+	/* Complete open auth and association. */
+	n = make_beacon(f, "wpa24");
+	inic_sta_rx(&st, f, n);
+	n = make_auth_rsp(f, sta_mac, 2, 0);
+	inic_sta_rx(&st, f, n);
+	/* Association request must carry the RSN IE (id 48). */
+	if (nsent != 3 || sent[2][0] != 0x00)
+		return 53;
+	{
+		int found = 0;
+
+		for (n = 28; n + 2 <= sent_len[2]; n++) {
+			if (sent[2][n] == 48 && sent[2][n + 1] == 20)
+				found = 1;
+		}
+		if (!found)
+			return 54;
+	}
+	n = make_assoc_rsp(f, sta_mac, 0);
+	inic_sta_rx(&st, f, n);
+
+	/* Message 1: state WPA, message 2 sent with a valid MIC. */
+	{
+		unsigned char replay[8] = { 0, 0, 0, 0, 0, 0, 0, 1 };
+		unsigned char pmk[32];
+
+		wpa_pmk("wpa24", "password", pmk);
+		n = make_eapol_rx(f, 0x008a, replay, anonce, NULL, 0);
+		inic_sta_rx(&st, f, n);
+		if (st.state != INIC_STA_STATE_WPA ||
+		    st.wpa_state != INIC_STA_WPA_WAIT_M3 ||
+		    nsent != 4 || st.eapol_rx != 1 || st.eapol_tx != 1)
+			return 55;
+		if (sent[3][0] != 0x08 || sent[3][1] != 0x01 ||
+		    sent[3][30] != 0x88 || sent[3][31] != 0x8e)
+			return 56;
+		{
+			unsigned char *e = sent[3] + 32;
+			unsigned char mbuf[128], h[20];
+
+			wpa_ptk(pmk, anonce, st.snonce, ptk);
+			if (e[4] != 2 || e[5] != 0x01 || e[6] != 0x0a ||
+			    memcmp(e + 9, replay, 8) != 0 ||
+			    memcmp(e + 17, st.snonce, 32) != 0 ||
+			    e[99] != 48 || e[100] != 20)
+				return 57;
+			memcpy(mbuf, e, 99 + 22);
+			memset(mbuf + 81, 0, 16);
+			inic_hmac_sha1(ptk, 16, mbuf, 99 + 22, h);
+			if (memcmp(h, e + 81, 16) != 0)
+				return 58;
+		}
+	}
+
+	/* Message 3: wrapped GTK, message 4, keys installed. */
+	{
+		unsigned char replay[8] = { 0, 0, 0, 0, 0, 0, 0, 2 };
+		unsigned char kde[24];
+
+		memset(kde, 0, sizeof(kde));
+		kde[0] = 0xdd;
+		kde[1] = 22;
+		kde[2] = 0x00; kde[3] = 0x0f; kde[4] = 0xac; kde[5] = 1;
+		kde[6] = 0; kde[7] = 0;
+		memcpy(kde + 8, gtk, 16);
+		if (inic_aes_wrap(ptk + 16, kde, 24, wrapped) != 0)
+			return 59;
+		n = make_eapol_rx(f, 0x13ca, replay, anonce, wrapped, 32);
+		wpa_mic(ptk, f + 32, 99 + 32);
+		inic_sta_rx(&st, f, n);
+		if (st.state != INIC_STA_STATE_CONNECTED ||
+		    st.wpa_state != INIC_STA_WPA_READY || st.gtk_len != 16 ||
+		    memcmp(st.gtk, gtk, 16) != 0 || nsent != 5 ||
+		    st.eapol_tx != 2)
+			return 60;
+		{
+			unsigned char *e = sent[4] + 32;
+			unsigned char buf[99], h[20];
+
+			memcpy(buf, e, 99);
+			memset(buf + 81, 0, 16);
+			inic_hmac_sha1(ptk, 16, buf, 99, h);
+			if (e[4] != 2 || e[5] != 0x03 || e[6] != 0x0a ||
+			    memcmp(e + 9, replay, 8) != 0 ||
+			    memcmp(h, e + 81, 16) != 0 ||
+			    e[97] != 0 || e[98] != 0)
+				return 61;
+		}
+		/* TX data is protected and decrypts to the original payload. */
+		memset(eth, 0, sizeof(eth));
+		memcpy(eth, peer_mac, 6);
+		memcpy(eth + 6, sta_mac, 6);
+		eth[12] = 0x08; eth[13] = 0x06;
+		memset(eth + 14, 0x44, 28);
+		if (inic_sta_tx_eth(&st, eth, 42) != 0 || nsent != 6)
+			return 62;
+		if (sent[5][1] != 0x41 || sent_len[5] != 24 + 8 + 36 + 8 ||
+		    sent[5][24] != 1 || sent[5][27] != 0x20 ||
+		    sent[5][28] != 0 || sent[5][31] != 0)
+			return 63;
+		{
+			unsigned char plain[64], dpn[6];
+			unsigned int plen = 0;
+
+			dpn[5] = sent[5][24]; dpn[4] = sent[5][25];
+			dpn[3] = sent[5][28]; dpn[2] = sent[5][29];
+			dpn[1] = sent[5][30]; dpn[0] = sent[5][31];
+			if (inic_ccmp_decrypt(ptk + 32, dpn, sent[5], 24, 0,
+					     sent[5] + 32, 36 + 8, plain,
+					     &plen) != 0 || plen != 36 ||
+			    plain[0] != 0xaa || plain[2] != 0x03 ||
+			    plain[6] != 0x08 || plain[7] != 0x06 ||
+			    plain[8] != 0x44 || plain[35] != 0x44)
+				return 64;
+		}
+		/* RX data: CCMP FromDS frame is decrypted and delivered. */
+		memset(f, 0, sizeof(f));
+		f[0] = 0x08; f[1] = 0x42; /* FromDS | Protected */
+		memcpy(f + 4, sta_mac, 6);
+		memcpy(f + 10, ap_mac, 6);
+		memcpy(f + 16, peer_mac, 6);
+		{
+			unsigned char plain[64], ct[64];
+
+			memset(plain, 0x77, 36);
+			plain[0] = 0xaa; plain[1] = 0xaa; plain[2] = 0x03;
+			plain[3] = 0; plain[4] = 0; plain[5] = 0;
+			plain[6] = 0x08; plain[7] = 0x06;
+			if (inic_ccmp_encrypt(ptk + 32, pn, f, 24, 0, plain,
+					      36, ct) != 0)
+				return 65;
+			f[24] = 1; f[25] = 0; f[26] = 0; f[27] = 0x20;
+			f[28] = 0; f[29] = 0; f[30] = 0; f[31] = 0;
+			memcpy(f + 32, ct, 36 + 8);
+		}
+		to_host_len = 0;
+		inic_sta_rx(&st, f, 24 + 8 + 36 + 8);
+		if (st.dropped != 0 || st.rx_data != 3 || to_host_len != 42 ||
+		    memcmp(to_host, sta_mac, 6) != 0 ||
+		    memcmp(to_host + 6, peer_mac, 6) != 0 ||
+		    to_host[12] != 0x08 || to_host[13] != 0x06 ||
+		    to_host[14] != 0x77 || to_host[41] != 0x77)
+			return 66;
+		/* Replayed PN is dropped. */
+		to_host_len = 0;
+		inic_sta_rx(&st, f, 24 + 8 + 36 + 8);
+		if (st.dropped != 1 || to_host_len != 0)
+			return 67;
+	}
+	/* Beacon timeout: without beacons for 2 s, go back to scan. */
+	{
+		unsigned char replay[8] = { 0, 0, 0, 0, 0, 0, 0, 3 };
+		unsigned char anonce2[32], pmk[32], kde[24], wrapped2[64];
+		unsigned char replay4[8] = { 0, 0, 0, 0, 0, 0, 0, 4 };
+
+		inic_sta_tick(&st, 1000000);
+		n = make_beacon(f, "wpa24");
+		inic_sta_rx(&st, f, n);
+		inic_sta_tick(&st, 2500000);
+		if (st.state != INIC_STA_STATE_CONNECTED)
+			return 68;
+		inic_sta_tick(&st, 3000001);
+		if (st.state != INIC_STA_STATE_SCAN ||
+		    st.wpa_state != INIC_STA_WPA_WAIT_M1 ||
+		    memcmp(st.bssid, ap_mac, 6) != 0 ||
+		    st.last_reason != 0xff000000u || nsent != 7 ||
+		    sent[6][0] != 0x40 || st.channel != 6)
+			return 69;
+		/* Scan hops to channel 7: the BSSID is kept, the AP is found there. */
+		inic_sta_tick(&st, 3000001 + INIC_STA_SCAN_DWELL_US + 1);
+		if (st.state != INIC_STA_STATE_SCAN || st.channel != 7 ||
+		    set_ch != 7 || nsent != 8 || sent[7][0] != 0x40)
+			return 70;
+		n = make_beacon(f, "wpa24");
+		inic_sta_rx(&st, f, n);
+		if (st.state != INIC_STA_STATE_AUTH || st.channel != 7)
+			return 71;
+		n = make_auth_rsp(f, sta_mac, 2, 0);
+		inic_sta_rx(&st, f, n);
+		n = make_assoc_rsp(f, sta_mac, 0);
+		inic_sta_rx(&st, f, n);
+		if (st.state != INIC_STA_STATE_WPA || nsent != 10)
+			return 72;
+		for (i = 0; i < 32; i++)
+			anonce2[i] = (unsigned char)(0x60 + i);
+		wpa_pmk("wpa24", "password", pmk);
+		n = make_eapol_rx(f, 0x008a, replay, anonce2, NULL, 0);
+		inic_sta_rx(&st, f, n);
+		if (st.wpa_state != INIC_STA_WPA_WAIT_M3 || nsent != 11)
+			return 73;
+		wpa_ptk(pmk, anonce2, st.snonce, ptk);
+		memset(kde, 0, sizeof(kde));
+		kde[0] = 0xdd;
+		kde[1] = 22;
+		kde[2] = 0x00; kde[3] = 0x0f; kde[4] = 0xac; kde[5] = 1;
+		memcpy(kde + 8, gtk, 16);
+		if (inic_aes_wrap(ptk + 16, kde, 24, wrapped2) != 0)
+			return 74;
+		n = make_eapol_rx(f, 0x13ca, replay4, anonce2, wrapped2, 32);
+		wpa_mic(ptk, f + 32, 99 + 32);
+		inic_sta_rx(&st, f, n);
+		if (st.state != INIC_STA_STATE_CONNECTED ||
+		    st.wpa_state != INIC_STA_WPA_READY || st.gtk_len != 16 ||
+		    memcmp(st.gtk, gtk, 16) != 0 || nsent != 12 ||
+		    st.channel != 7)
+			return 75;
+	}
+	/* Group key rekey: AP message 1/2 installs a new GTK, STA sends 2/2. */
+	{
+		unsigned char replay5[8] = { 0, 0, 0, 0, 0, 0, 0, 5 };
+		unsigned char gtk2[16], kde[24], wrapped3[64], nonce0[32];
+		unsigned char pn2[6] = { 0, 0, 0, 0, 0, 1 };
+
+		for (i = 0; i < 16; i++)
+			gtk2[i] = (unsigned char)(0xb0 + i);
+		memset(kde, 0, sizeof(kde));
+		kde[0] = 0xdd;
+		kde[1] = 22;
+		kde[2] = 0x00; kde[3] = 0x0f; kde[4] = 0xac; kde[5] = 1;
+		kde[6] = 1; kde[7] = 0;
+		memcpy(kde + 8, gtk2, 16);
+		if (inic_aes_wrap(ptk + 16, kde, 24, wrapped3) != 0)
+			return 76;
+		memset(nonce0, 0, sizeof(nonce0));
+		{
+			unsigned char ep[256], plain_ep[160], ct[160];
+			unsigned char pn_ep[6] = { 0, 0, 0, 0, 0, 1 };
+			unsigned int elen;
+
+			n = make_eapol_rx(ep, 0x1382, replay5, nonce0,
+					   wrapped3, 32);
+			wpa_mic(ptk, ep + 32, 99 + 32);
+			/* FRITZ sends group message 1 protected by the PTK. */
+			memset(f, 0, sizeof(f));
+			f[0] = 0x08; f[1] = 0x42;
+			memcpy(f + 4, sta_mac, 6);
+			memcpy(f + 10, ap_mac, 6);
+			memcpy(f + 16, ap_mac, 6);
+			memset(plain_ep, 0, sizeof(plain_ep));
+			plain_ep[0] = 0xaa; plain_ep[1] = 0xaa; plain_ep[2] = 0x03;
+			plain_ep[6] = 0x88; plain_ep[7] = 0x8e;
+			elen = n - 32;
+			memcpy(plain_ep + 8, ep + 32, elen);
+			if (inic_ccmp_encrypt(ptk + 32, pn_ep, f, 24, 0,
+					     plain_ep, 8 + elen, ct) != 0)
+				return 81;
+			f[24] = 1; f[25] = 0; f[26] = 0; f[27] = 0x20;
+			f[28] = 0; f[29] = 0; f[30] = 0; f[31] = 0;
+			memcpy(f + 32, ct, 8 + elen + 8);
+			inic_sta_rx(&st, f, 24 + 8 + 8 + elen + 8);
+		}
+		if (st.state != INIC_STA_STATE_CONNECTED ||
+		    st.wpa_state != INIC_STA_WPA_READY || st.gtk_len != 16 ||
+		    st.gtk_keyid != 1 || memcmp(st.gtk, gtk2, 16) != 0 ||
+		    nsent != 13 || st.eapol_tx != 5)
+			return 77;
+		{
+			unsigned char *e = sent[12] + 32;
+			unsigned char buf[99], h[20];
+
+			memcpy(buf, e, 99);
+			memset(buf + 81, 0, 16);
+			inic_hmac_sha1(ptk, 16, buf, 99, h);
+			if (e[4] != 2 || e[5] != 0x03 || e[6] != 0x02 ||
+			    memcmp(e + 9, replay5, 8) != 0 ||
+			    memcmp(h, e + 81, 16) != 0 ||
+			    e[97] != 0 || e[98] != 0)
+				return 78;
+		}
+		/* Group RX frame uses the new GTK and key id 1. */
+		memset(f, 0, sizeof(f));
+		f[0] = 0x08; f[1] = 0x42;
+		memcpy(f + 4, bcast, 6);
+		memcpy(f + 10, ap_mac, 6);
+		memcpy(f + 16, ap_mac, 6);
+		{
+			unsigned char plain[64], ct[64];
+
+			memset(plain, 0x66, 36);
+			plain[0] = 0xaa; plain[1] = 0xaa; plain[2] = 0x03;
+			plain[3] = 0; plain[4] = 0; plain[5] = 0;
+			plain[6] = 0x08; plain[7] = 0x00;
+			if (inic_ccmp_encrypt(gtk2, pn2, f, 24, 0, plain,
+					      36, ct) != 0)
+				return 79;
+			f[24] = 1; f[25] = 0; f[26] = 0; f[27] = 0x60;
+			f[28] = 0; f[29] = 0; f[30] = 0; f[31] = 0;
+			memcpy(f + 32, ct, 36 + 8);
+		}
+		to_host_len = 0;
+		{
+			unsigned int rx_before = st.rx_data;
+
+			inic_sta_rx(&st, f, 24 + 8 + 36 + 8);
+			if (st.dropped != 1 || st.rx_data != rx_before + 1 ||
+			    to_host_len != 42 ||
+			    memcmp(to_host, bcast, 6) != 0 ||
+			    memcmp(to_host + 6, ap_mac, 6) != 0 ||
+			    to_host[12] != 0x08 || to_host[13] != 0x00 ||
+			    to_host[14] != 0x66 || to_host[41] != 0x66)
+				return 80;
+		}
+	}
+	printf("test_sta: ok (open + wpa2 + rekey + beacon timeout)\n");
 	return 0;
 }

@@ -29,8 +29,11 @@ $(BUILD)/test_proto: tests/test_proto.c firmware/src/proto.c firmware/src/image.
 $(BUILD)/test_ap: tests/test_ap.c firmware/src/ap.c firmware/src/util.c firmware/src/ap.h include/inic_proto.h | $(BUILD)
 	$(CC) $(CFLAGS) $< firmware/src/ap.c firmware/src/util.c -o $@
 
-$(BUILD)/test_sta: tests/test_sta.c firmware/src/sta.c firmware/src/util.c firmware/src/sta.h include/inic_proto.h | $(BUILD)
-	$(CC) $(CFLAGS) $< firmware/src/sta.c firmware/src/util.c -o $@
+$(BUILD)/test_sta: tests/test_sta.c firmware/src/sta.c firmware/src/crypto.c firmware/src/util.c firmware/src/sta.h include/inic_proto.h | $(BUILD)
+	$(CC) $(CFLAGS) $< firmware/src/sta.c firmware/src/crypto.c firmware/src/util.c -o $@
+
+$(BUILD)/test_crypto: tests/test_crypto.c firmware/src/crypto.c firmware/src/util.c firmware/src/crypto.h | $(BUILD)
+	$(CC) $(CFLAGS) $< firmware/src/crypto.c firmware/src/util.c -o $@
 
 $(BUILD)/test_wifi_calc: tests/test_wifi_calc.c firmware/src/wifi_calc.h | $(BUILD)
 	$(CC) $(CFLAGS) -Ifirmware/src $< -o $@
@@ -44,7 +47,7 @@ $(BUILD)/test_wifi53_power: tests/test_wifi53_power.c firmware/src/wifi53_power.
 $(BUILD)/test_raw.bin: | $(BUILD)
 	$(PYTHON) -c 'd=(b"open-inic-debug-"*100 + bytes(range(256))*8 + b"\0"*4096 + b"ABABAB"*300); open("$@","wb").write(d)'
 
-test: $(BUILD)/test_image $(BUILD)/test_proto $(BUILD)/test_ap $(BUILD)/test_sta $(BUILD)/test_wifi_calc $(BUILD)/test_wifi53 $(BUILD)/test_wifi53_power $(BUILD)/test_raw.bin
+test: $(BUILD)/test_image $(BUILD)/test_proto $(BUILD)/test_ap $(BUILD)/test_sta $(BUILD)/test_crypto $(BUILD)/test_wifi_calc $(BUILD)/test_wifi53 $(BUILD)/test_wifi53_power $(BUILD)/test_raw.bin
 	$(PYTHON) tools/inic_image.py pack $(BUILD)/test_raw.bin $(BUILD)/test_lzss.img --comp lzss
 	$(PYTHON) tools/inic_image.py pack $(BUILD)/test_raw.bin $(BUILD)/test_raw.img --comp raw
 	$(PYTHON) tools/inic_image.py info $(BUILD)/test_lzss.img
@@ -55,6 +58,7 @@ test: $(BUILD)/test_image $(BUILD)/test_proto $(BUILD)/test_ap $(BUILD)/test_sta
 	$(BUILD)/test_proto
 	$(BUILD)/test_ap
 	$(BUILD)/test_sta
+	$(BUILD)/test_crypto
 	$(BUILD)/test_wifi_calc
 	$(BUILD)/test_wifi53
 	$(BUILD)/test_wifi53_power

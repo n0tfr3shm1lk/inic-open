@@ -9,10 +9,10 @@
  *
  * The layer is independent of the hardware: it only produces and consumes
  * raw 802.11 frames through struct inic_sta_ops, so it can be tested on a
- * host. Supported: open system authentication, association to an open BSS
- * on the chosen channel, data in both directions (ToDS / FromDS).
- * Not supported: scanning other channels, encryption (WPA/WEP), HT/VHT,
- * power save.
+ * host. Supported: open system authentication, association to a BSS on the
+ * chosen channel, data in both directions (ToDS / FromDS), and WPA2-PSK with
+ * CCMP (4-way handshake, group key rekey, software AES/CCMP in crypto.c).
+ * Not supported: WEP/TKIP/WPA, WPA3, HT/VHT, power save.
  */
 
 #define INIC_STA_TX_RATE_CCK_1M   0u /* inic_wifi_tx rate codes */
@@ -22,6 +22,9 @@
 
 #define INIC_STA_FRAME_MAX 1100u
 #define INIC_STA_RETRY_US  250000u /* resend probe/auth/assoc after this */
+#define INIC_STA_BEACON_TIMEOUT_US 2000000u /* no beacon -> scan again */
+#define INIC_STA_SCAN_DWELL_US      200000u /* stay on one scan channel */
+#define INIC_STA_EAPOL_MAX 512u
 
 struct inic_sta_ops {
 	/* Tune the radio; returns 0 on success. */
@@ -53,10 +56,42 @@ struct inic_sta {
 	inic_u32 rx_data;
 	inic_u32 tx_data;
 	inic_u32 dropped;
+	/* WPA2-PSK state (used only when pass_len is set). */
+	inic_u8 wpa;      /* 1 if a passphrase was configured */
+	inic_u8 wpa_state; /* INIC_STA_WPA_* */
+	inic_u8 pass_len;
+	inic_u8 pass[64];
+	inic_u8 pmk[32];
+	inic_u8 kck[16];
+	inic_u8 kek[16];
+	inic_u8 tk[16];
+	inic_u8 anonce[32];
+	inic_u8 snonce[32];
+	inic_u8 replay[8];
+	inic_u8 gtk[16];
+	inic_u8 gtk_len;
+	inic_u8 gtk_keyid;
+	inic_u8 tx_pn[6];
+	inic_u8 rx_pn[6];
+	inic_u8 rx_gtk_pn[6];
+	inic_u32 eapol_tx;
+	inic_u32 eapol_rx;
+	inic_u32 last_status;
+	inic_u32 last_reason;
+	inic_u32 last_beacon_us;
+	inic_u32 last_scan_us;
+	inic_u8 scan_fresh;
+	inic_u32 nonce_ctr;
 };
 
 void inic_sta_init(struct inic_sta *st, const struct inic_sta_ops *ops,
 		   const inic_u8 mac[6]);
+
+/*
+ * Enable WPA2-PSK (CCMP) with a passphrase of 8..63 bytes. Must be called
+ * before inic_sta_start. Returns 0, or -2 for a bad length.
+ */
+int inic_sta_set_pass(struct inic_sta *st, const inic_u8 *pass, inic_u32 len);
 
 /*
  * Start a connection attempt: tune the radio to channel and send a probe

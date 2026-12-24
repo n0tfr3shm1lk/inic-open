@@ -23,7 +23,8 @@ struct inic_proto {
 	int (*ap_tx_eth)(int radio, const inic_u8 *eth, inic_u32 len);
 	/* Station (client) hooks (optional). `radio` is -1 for auto, 0 or 1. */
 	int (*sta_start)(int radio, inic_u32 channel, const inic_u8 *ssid,
-			 inic_u32 ssid_len, inic_u8 bssid[6]);
+			 inic_u32 ssid_len, const inic_u8 *pass, inic_u32 pass_len,
+			 inic_u8 bssid[6]);
 	int (*sta_stop)(int radio);
 	inic_u32 (*sta_status)(int radio, inic_u8 *out, inic_u32 max);
 	int (*sta_tx_eth)(int radio, const inic_u8 *eth, inic_u32 len);
