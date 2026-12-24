@@ -11,11 +11,11 @@ static const unsigned char ap_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
 static const unsigned char peer_mac[6] = { 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb };
 static const unsigned char bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 
-static unsigned char sent[16][1100];
+static unsigned char sent[16][INIC_STA_FRAME_MAX];
 static unsigned int sent_len[16], sent_rate[16];
 static int nsent;
 
-static unsigned char to_host[1024];
+static unsigned char to_host[INIC_AP_DATA_MAX];
 static unsigned int to_host_len;
 
 static int set_ch;

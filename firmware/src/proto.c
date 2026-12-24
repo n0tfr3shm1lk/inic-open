@@ -332,7 +332,7 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 	}
 	case INIC_MSG_WIFI_CHANNEL: {
 		struct inic_wifi_channel_rsp rsp;
-		inic_u32 channel;
+		inic_u32 channel, width = INIC_WIFI_WIDTH_20;
 		inic_s32 status;
 		int radio;
 
@@ -340,14 +340,16 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 			goto err;
 		channel = inic_get_le32(pay);
 		radio = (plen >= 8u) ? (int)inic_get_le32(pay + 4) : 0;
+		if (plen >= 12u)
+			width = inic_get_le32(pay + 8);
 		if (radio == 1) {
 			if (!p->wifi2_set_channel)
 				goto err;
-			status = p->wifi2_set_channel((int)channel);
+			status = p->wifi2_set_channel((int)channel, (int)width);
 		} else {
 			if (!p->wifi_set_channel)
 				goto err;
-			status = p->wifi_set_channel((int)channel);
+			status = p->wifi_set_channel((int)channel, (int)width);
 		}
 		inic_memset(&rsp, 0, sizeof(rsp));
 		rsp.status = status;

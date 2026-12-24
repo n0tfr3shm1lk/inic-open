@@ -76,9 +76,12 @@ static void fake_wifi_info(struct inic_wifi_info *info)
 }
 
 static int fake_set_channel_rc;
+static int fake_set_channel_width = -1;
 
-static int fake_wifi_set_channel(int channel)
+static int fake_wifi_set_channel(int channel, int width)
 {
+	(void)channel;
+	fake_set_channel_width = width;
 	return fake_set_channel_rc;
 }
 
@@ -402,6 +405,7 @@ int main(void)
 	/* WIFI_CHANNEL success and failure. */
 	proto.wifi_set_channel = fake_wifi_set_channel;
 	fake_set_channel_rc = 0;
+	fake_set_channel_width = -1;
 	inic_put_le32(req2, 6);
 	len = make_req(req, INIC_MSG_WIFI_CHANNEL, INIC_F_REQ, 116, req2, 4);
 	if (inic_proto_handle(&proto, req, len) != 0 ||
@@ -413,8 +417,20 @@ int main(void)
 	    inic_get_le32(last_tx + 28) != 0xf3 ||
 	    inic_get_le32(last_tx + 32) != 0x07 ||
 	    inic_get_le32(last_tx + 36) != 0x03 ||
-	    inic_get_le32(last_tx + 40) != 0x30)
+	    inic_get_le32(last_tx + 40) != 0x30 ||
+	    fake_set_channel_width != 0)
 		return 34;
+	/* Optional width extension: channel, radio, width. */
+	fake_set_channel_width = -1;
+	inic_put_le32(req2 + 0, 36);
+	inic_put_le32(req2 + 4, 0);
+	inic_put_le32(req2 + 8, INIC_WIFI_WIDTH_40_ABOVE);
+	len = make_req(req, INIC_MSG_WIFI_CHANNEL, INIC_F_REQ, 141, req2, 12);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    inic_get_le16(last_tx + 6) != INIC_F_RSP ||
+	    inic_get_le32(last_tx + 20) != 0 ||
+	    fake_set_channel_width != INIC_WIFI_WIDTH_40_ABOVE)
+		return 59;
 	inic_put_le32(req2, 200);
 	fake_set_channel_rc = -2;
 	len = make_req(req, INIC_MSG_WIFI_CHANNEL, INIC_F_REQ, 117, req2, 4);
@@ -565,7 +581,7 @@ int main(void)
 	/* Optional WPA2 passphrase extension reaches the hook. */
 	memset(req2, 0, sizeof(struct inic_ap_start_req));
 	inic_put_le32(req2 + 0, 6);
-	inic_put_le32(req2 + 8, INIC_AP_F_WPA3);
+	inic_put_le32(req2 + 8, INIC_AP_F_WPA3 | INIC_AP_F_HT40);
 	inic_put_le32(req2 + 12, 6);
 	memcpy(req2 + 16, "mynet!", 6);
 	inic_put_le32(req2 + 48, INIC_AP_RADIO1);
@@ -578,7 +594,7 @@ int main(void)
 		       sizeof(struct inic_ap_start_req));
 	if (inic_proto_handle(&proto, req, len) != 0 ||
 	    inic_get_le32(last_tx + 20) != 0 || fake_ap_radio != 1 ||
-	    fake_ap_flags != INIC_AP_F_WPA3 ||
+	    fake_ap_flags != (INIC_AP_F_WPA3 | INIC_AP_F_HT40) ||
 	    fake_ap_pass_len != 9 || fake_ap_rekey != 30 ||
 	    memcmp(fake_ap_pass, "secret123", 9) != 0)
 		return 58;

@@ -23,6 +23,7 @@ struct tx_rec {
 static struct tx_rec txq[32];
 static unsigned int ntx;
 static int fake_channel;
+static int fake_width;
 static int fake_set_channel_rc;
 static int fake_tx_rc;
 static int fake_beacon_rc;
@@ -31,9 +32,10 @@ static unsigned int beacon_len, beacon_int, beacon_band5, beacon_on;
 static unsigned char host_eth[2048];
 static unsigned int host_len, host_count;
 
-static int f_set_channel(int ch)
+static int f_set_channel(int ch, int width)
 {
 	fake_channel = ch;
+	fake_width = width;
 	return fake_set_channel_rc;
 }
 
@@ -63,6 +65,14 @@ static int f_beacon_set(const inic_u8 *frame, inic_u32 len, inic_u32 tu, int ban
 	return 0;
 }
 
+static int f_beacon_tim(inic_u32 off, const inic_u8 *data, inic_u32 len)
+{
+	if (off + len > beacon_len)
+		return -1;
+	memcpy(beacon + off, data, len);
+	return 0;
+}
+
 static void f_beacon_stop(void)
 {
 	beacon_on = 0;
@@ -80,6 +90,7 @@ static const struct inic_ap_ops ops = {
 	.set_channel = f_set_channel,
 	.tx = f_tx,
 	.beacon_set = f_beacon_set,
+	.beacon_tim = f_beacon_tim,
 	.beacon_stop = f_beacon_stop,
 	.to_host = f_to_host,
 };
@@ -97,6 +108,7 @@ static void reset_fake(void)
 	host_count = 0;
 	host_len = 0;
 	fake_set_channel_rc = fake_tx_rc = fake_beacon_rc = 0;
+	fake_width = -1;
 	beacon_on = 0;
 }
 
@@ -998,12 +1010,17 @@ static void test_beacon_24(void)
 	ie = find_ie(beacon + 36, beacon_len - 36, 3, &l);
 	CHECK(ie && l == 1 && ie[0] == 6);
 	ie = find_ie(beacon + 36, beacon_len - 36, 5, &l);
-	CHECK(ie && l == 4 && ie[1] == 1);
+	CHECK(ie && l == 6 && ie[1] == 1);
 	ie = find_ie(beacon + 36, beacon_len - 36, 1, &l);
 	CHECK(ie && l == 8 && ie[0] == 0x82);
 	ie = find_ie(beacon + 36, beacon_len - 36, 50, &l);
 	CHECK(ie && l == 4);
 	CHECK(find_ie(beacon + 36, beacon_len - 36, 42, &l) != NULL);
+	/* HT20: no HT Capabilities or HT Operation elements. */
+	CHECK(find_ie(beacon + 36, beacon_len - 36, 45, &l) == NULL);
+	CHECK(find_ie(beacon + 36, beacon_len - 36, 61, &l) == NULL);
+	/* HT20: no WMM Parameter Element. */
+	CHECK(find_ie(beacon + 36, beacon_len - 36, 221, &l) == NULL);
 }
 
 static void test_beacon_5ghz_hidden(void)
@@ -1019,6 +1036,68 @@ static void test_beacon_5ghz_hidden(void)
 	CHECK(find_ie(beacon + 36, beacon_len - 36, 50, &l) == NULL);
 	ie = find_ie(beacon + 36, beacon_len - 36, 1, &l);
 	CHECK(ie && l == 8 && ie[0] == 0x8c);
+}
+
+static void test_ht40(void)
+{
+	unsigned char l = 0;
+	const unsigned char *ie;
+	unsigned int i, seen_assoc = 0;
+
+	/* 5 GHz HT40 above: 40 MHz in HT Cap and secondary above in HT Op. */
+	start_ap(36, INIC_AP_F_HT40);
+	CHECK(fake_width == INIC_WIFI_WIDTH_40_ABOVE && beacon_band5);
+	ie = find_ie(beacon + 36, beacon_len - 36, 45, &l);
+	CHECK(ie && l == 26 && ie[0] == 0x02 && ie[1] == 0x00 && ie[2] == 0x1b);
+	ie = find_ie(beacon + 36, beacon_len - 36, 61, &l);
+	CHECK(ie && l == 22 && ie[0] == 36 && ie[1] == 0x05);
+	ie = find_ie(beacon + 36, beacon_len - 36, 221, &l);
+	CHECK(ie && l == 24 && ie[0] == 0x00 && ie[1] == 0x50 && ie[2] == 0xf2 &&
+	      ie[3] == 0x02 && ie[4] == 0x01);
+
+	/* 2.4 GHz HT40 below: secondary channel offset 3. */
+	start_ap(6, INIC_AP_F_HT40_MINUS);
+	CHECK(fake_width == INIC_WIFI_WIDTH_40_BELOW && !beacon_band5);
+	ie = find_ie(beacon + 36, beacon_len - 36, 61, &l);
+	CHECK(ie && l == 22 && ie[0] == 6 && ie[1] == 0x07);
+
+	/* 2.4 GHz HT40 above. */
+	start_ap(6, INIC_AP_F_HT40);
+	CHECK(fake_width == INIC_WIFI_WIDTH_40_ABOVE);
+	ie = find_ie(beacon + 36, beacon_len - 36, 61, &l);
+	CHECK(ie && l == 22 && ie[0] == 6 && ie[1] == 0x05);
+
+	/* Association response repeats the HT elements. */
+	send_auth(STA_A, 0, 1);
+	send_assoc(STA_A);
+	for (i = 0; i < ntx; i++) {
+		if ((txq[i].f[0] >> 4) != 1) /* not an association response */
+			continue;
+		seen_assoc = 1;
+		ie = find_ie(txq[i].f + 30, txq[i].len - 30, 45, &l);
+		CHECK(ie && l == 26 && ie[0] == 0x02 && ie[1] == 0x00);
+		ie = find_ie(txq[i].f + 30, txq[i].len - 30, 61, &l);
+		CHECK(ie && l == 22 && ie[0] == 6 && ie[1] == 0x05);
+		ie = find_ie(txq[i].f + 30, txq[i].len - 30, 221, &l);
+		CHECK(ie && l == 24 && ie[4] == 0x01);
+	}
+	CHECK(seen_assoc);
+
+	/* AP data frames in an HT40/WMM BSS are QoS Data (subtype 8). */
+	ntx = 0;
+	{
+		unsigned char eth[64];
+
+		memset(eth, 0, sizeof(eth));
+		memcpy(eth, STA_A, 6);
+		memcpy(eth + 6, AP_MAC, 6);
+		eth[12] = 0x08;
+		eth[13] = 0x00;
+		CHECK(inic_ap_tx_eth(&ap, eth, sizeof(eth)) == 0);
+		CHECK(ntx == 1 && txq[0].f[0] == 0x88 && txq[0].f[1] == 0x02 &&
+		      txq[0].f[24] == 0 && txq[0].f[25] == 0);
+		CHECK(txq[0].len == 26 + 8 + 50);
+	}
 }
 
 static void test_start_validation(void)
@@ -1331,10 +1410,10 @@ static void test_power_save(void)
 	n = inic_ap_build_beacon(&ap, bcn, sizeof(bcn), 0, NULL);
 	CHECK(n > 0);
 	ie = find_ie(bcn + 36, n - 36, 5, &l);
-	CHECK(ie && l == 4 && (ie[3] & 0x02));
+	CHECK(ie && l == 6 && (ie[3] & 0x02));
 	/* The installed beacon template was refreshed with the same TIM. */
 	ie = find_ie(beacon + 36, beacon_len - 36, 5, &l);
-	CHECK(ie && l == 4 && (ie[3] & 0x02));
+	CHECK(ie && l == 6 && (ie[3] & 0x02));
 
 	/* A second frame is queued; More Data is set on the first response. */
 	eth[14] = 0x66;
@@ -1342,7 +1421,7 @@ static void test_power_save(void)
 	CHECK(ntx == 0 && ap.sta[0].ps_count == 2);
 	n = inic_ap_build_beacon(&ap, bcn, sizeof(bcn), 0, NULL);
 	ie = find_ie(bcn + 36, n - 36, 5, &l);
-	CHECK(ie && l == 4 && (ie[3] & 0x02));
+	CHECK(ie && l == 6 && (ie[3] & 0x02));
 
 	/* Broadcast is buffered until DTIM while a STA sleeps. */
 	memcpy(eth, BCAST, 6);
@@ -1350,7 +1429,7 @@ static void test_power_save(void)
 	CHECK(ntx == 0 && ap.group_count == 1);
 	n = inic_ap_build_beacon(&ap, bcn, sizeof(bcn), 0, NULL);
 	ie = find_ie(bcn + 36, n - 36, 5, &l);
-	CHECK(ie && l == 4 && (ie[2] & 0x01));
+	CHECK(ie && l == 6 && (ie[2] & 0x01));
 	ntx = 0;
 
 	/* PS-Poll sends one buffered frame with More Data; second poll the rest. */
@@ -1366,7 +1445,7 @@ static void test_power_save(void)
 	CHECK(ap.sta[0].tx_frames == 2);
 	n = inic_ap_build_beacon(&ap, bcn, sizeof(bcn), 0, NULL);
 	ie = find_ie(bcn + 36, n - 36, 5, &l);
-	CHECK(ie && l == 4 && ie[3] == 0);
+	CHECK(ie && l == 6 && ie[3] == 0);
 
 	/* PM=0 flushes the station queue and, with nobody sleeping, group frames. */
 	ntx = 0;
@@ -1403,7 +1482,7 @@ static void test_power_save(void)
 	CHECK(ap.sta[0].state == 0 && ap.sta[0].ps_count == 0);
 	n = inic_ap_build_beacon(&ap, bcn, sizeof(bcn), 0, NULL);
 	ie = find_ie(bcn + 36, n - 36, 5, &l);
-	CHECK(ie && l == 4 && ie[3] == 0);
+	CHECK(ie && l == 6 && ie[3] == 0);
 }
 
 static void test_dtim_group(void)
@@ -1434,10 +1513,10 @@ static void test_dtim_group(void)
 	CHECK(ntx == 0 && ap.group_count == 1);
 	n = inic_ap_build_beacon(&ap, bcn, sizeof(bcn), 0, NULL);
 	ie = find_ie(bcn + 36, n - 36, 5, &l);
-	CHECK(ie && l == 4 && ie[0] == 0 && ie[1] == 1 && (ie[2] & 0x01));
+	CHECK(ie && l == 6 && ie[0] == 0 && ie[1] == 1 && (ie[2] & 0x01));
 	/* The installed beacon template carries the same group bit. */
 	ie = find_ie(beacon + 36, beacon_len - 36, 5, &l);
-	CHECK(ie && l == 4 && (ie[2] & 0x01));
+	CHECK(ie && l == 6 && (ie[2] & 0x01));
 
 	/* Tick alone does not flush; the DTIM event does. */
 	inic_ap_tick(&ap, 112399);
@@ -1447,7 +1526,7 @@ static void test_dtim_group(void)
 	CHECK(memcmp(txq[0].f + 4, BCAST, 6) == 0 && txq[0].flags == 0);
 	CHECK(txq[0].rate == INIC_AP_TX_RATE_CCK_1M && txq[0].f[32] == 0x99);
 	ie = find_ie(beacon + 36, beacon_len - 36, 5, &l);
-	CHECK(ie && l == 4 && !(ie[2] & 0x01));
+	CHECK(ie && l == 6 && !(ie[2] & 0x01));
 	ntx = 0;
 	inic_ap_dtim(&ap); /* empty queue: nothing is sent */
 	CHECK(ntx == 0);
@@ -1497,7 +1576,7 @@ static void test_timeout(void)
 	      memcmp(txq[0].f + 4, STA_A, 6) == 0 && le16(txq[0].f + 24) == 4);
 	n = inic_ap_build_beacon(&ap, bcn, sizeof(bcn), 0, NULL);
 	ie = find_ie(bcn + 36, n - 36, 5, &l);
-	CHECK(ie && l == 4 && ie[3] == 0 && !(ie[2] & 0x01));
+	CHECK(ie && l == 6 && ie[3] == 0 && !(ie[2] & 0x01));
 
 	/* An authenticated station that never associates is removed quietly. */
 	send_auth(STA_B, 0, 1);
@@ -1585,6 +1664,7 @@ int main(void)
 {
 	test_beacon_24();
 	test_beacon_5ghz_hidden();
+	test_ht40();
 	test_start_validation();
 	test_probe();
 	test_auth_assoc();

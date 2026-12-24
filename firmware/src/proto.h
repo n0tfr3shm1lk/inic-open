@@ -9,7 +9,7 @@ struct inic_proto {
 	void *send_ctx;
 	void (*wifi_info)(struct inic_wifi_info *info);
 	int (*wifi_init)(void);
-	int (*wifi_set_channel)(int channel);
+	int (*wifi_set_channel)(int channel, int width);
 	int (*wifi_tx)(const struct inic_wifi_tx_req *req, const inic_u8 *frame,
 		       inic_u32 len, struct inic_wifi_tx_rsp *rsp);
 	int (*wifi_rx)(struct inic_wifi_rx_rsp *rsp, inic_u8 *frame,
@@ -36,7 +36,7 @@ struct inic_proto {
 	/* Second radio (RT5392L on PCIe) hooks. */
 	void (*wifi2_info)(struct inic_wifi_info *info);
 	int (*wifi2_init)(void);
-	int (*wifi2_set_channel)(int channel);
+	int (*wifi2_set_channel)(int channel, int width);
 	int (*eeprom2_set)(const inic_u8 *data, inic_u32 len);
 	int (*fw53_set)(inic_u32 offset, const inic_u8 *data, inic_u32 len);
 	char name[16];

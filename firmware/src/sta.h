@@ -20,7 +20,7 @@
 #define INIC_STA_TX_RATE_OFDM_6M  4u
 #define INIC_STA_TX_RATE_OFDM_12M 6u
 
-#define INIC_STA_FRAME_MAX 1100u
+#define INIC_STA_FRAME_MAX 1600u
 #define INIC_STA_RETRY_US  250000u /* resend probe/auth/assoc after this */
 #define INIC_STA_BEACON_TIMEOUT_US 2000000u /* no beacon -> scan again */
 #define INIC_STA_SCAN_DWELL_US      200000u /* stay on one scan channel */

@@ -35,7 +35,10 @@
 #define EID_DS_PARAM  3
 #define EID_TIM       5
 #define EID_ERP       42
+#define EID_HT_CAP    45
 #define EID_EXT_RATES 50
+#define EID_HT_OP     61
+#define EID_WMM       221
 
 #define CAP_ESS 0x0001u
 #define CAP_PRIVACY 0x0010u
@@ -131,6 +134,45 @@ static inic_u8 *put_rsn_ie(const struct inic_ap *ap, inic_u8 *p)
 		return put_ie(p, EID_RSN, rsn_ie_ccmp_sae,
 			      sizeof(rsn_ie_ccmp_sae));
 	return put_ie(p, EID_RSN, rsn_ie_ccmp_psk, sizeof(rsn_ie_ccmp_psk));
+}
+
+/* WMM Parameter Element: QoS is required for 802.11n (HT) on Linux. */
+static const inic_u8 wmm_ie[] = {
+	0x00, 0x50, 0xf2, 0x02,             /* OUI, type 2 (WMM) */
+	0x01, 0x01, 0x80, 0x00,             /* subtype 1, version 1, QoS info */
+	0x03, 0xa4, 0x00, 0x00,             /* AC_BE */
+	0x27, 0xa4, 0x00, 0x00,             /* AC_BK */
+	0x42, 0x43, 0x5e, 0x00,             /* AC_VI */
+	0x62, 0x32, 0x2f, 0x00              /* AC_VO */
+};
+
+/*
+ * HT Capabilities and HT Operation elements for an HT40 BSS. The station
+ * sees the 40 MHz width and the secondary channel offset. Only MCS 0..7
+ * are advertised: our TX path sends one spatial stream.
+ */
+static inic_u8 *put_ht_ies(const struct inic_ap *ap, inic_u8 *p)
+{
+	static const inic_u8 ht_cap[26] = {
+		0x02, 0x00,             /* HT Cap Info: 20/40 MHz supported */
+		0x1b,                   /* A-MPDU parameters */
+		0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00,             /* HT Extended Capabilities */
+		0x00, 0x00, 0x00, 0x00, /* TX Beamforming Capabilities */
+		0x00                    /* ASEL Capability */
+	};
+	inic_u8 op[22];
+
+	if (!ap->ht40)
+		return p;
+	inic_memset(op, 0, sizeof(op));
+	op[0] = (inic_u8)ap->channel;
+	/* Secondary channel offset (1 = above, 3 = below) and 20/40 width. */
+	op[1] = ap->ht40_minus ? 0x07 : 0x05;
+	p = put_ie(p, EID_HT_CAP, ht_cap, sizeof(ht_cap));
+	p = put_ie(p, EID_HT_OP, op, sizeof(op));
+	return p;
 }
 
 /* Check an RSN IE body for group CCMP, pairwise CCMP and AKM PSK. */
@@ -274,7 +316,7 @@ inic_u32 inic_ap_build_beacon(const struct inic_ap *ap, inic_u8 *buf,
 	inic_u8 *p;
 	inic_u8 tmp[4];
 	inic_u8 tim[6];
-	inic_u32 i, tim_len = 1;
+	inic_u32 i, tim_len = 3; /* fixed bitmap (AID 1..16): stable TIM layout */
 
 	if (max < 128)
 		return 0;
@@ -331,6 +373,9 @@ inic_u32 inic_ap_build_beacon(const struct inic_ap *ap, inic_u8 *buf,
 		p = put_ie(p, EID_EXT_RATES, rates_bg_ext,
 			   sizeof(rates_bg_ext));
 	}
+	p = put_ht_ies(ap, p);
+	if (ap->ht40)
+		p = put_ie(p, EID_WMM, wmm_ie, sizeof(wmm_ie));
 	if (ap->wpa)
 		p = put_rsn_ie(ap, p);
 	return (inic_u32)(p - buf);
@@ -346,6 +391,30 @@ static void ap_refresh_beacon(struct inic_ap *ap)
 				 (const inic_u8 *)0);
 	if (n)
 		ap->ops.beacon_set(beacon_scratch, n, ap->beacon_int, ap->band5);
+}
+
+/* Rewrite only the TIM element in the installed beacon; do not restart TBTT. */
+static void ap_tim_sync(struct inic_ap *ap)
+{
+	inic_u8 *p, *end;
+	inic_u32 n;
+
+	if (!ap->running)
+		return;
+	n = inic_ap_build_beacon(ap, beacon_scratch, sizeof(beacon_scratch), 0,
+				 (const inic_u8 *)0);
+	if (!n)
+		return;
+	p = beacon_scratch + MGMT_HDR_LEN + 12;
+	end = beacon_scratch + n;
+	while (p + 2 <= end && p + 2 + p[1] <= end) {
+		if (p[0] == EID_TIM && ap->ops.beacon_tim) {
+			ap->ops.beacon_tim((inic_u32)(p + 2 - beacon_scratch),
+					   p + 2, p[1]);
+			return;
+		}
+		p += 2 + p[1];
+	}
 }
 
 static int ap_send_mgmt(struct inic_ap *ap, inic_u32 len, inic_u32 flags)
@@ -394,6 +463,10 @@ static void send_assoc_resp(struct inic_ap *ap, const inic_u8 *da,
 		p = put_ie(p, EID_EXT_RATES, rates_bg_ext,
 			   sizeof(rates_bg_ext));
 	}
+	if (!status)
+		p = put_ht_ies(ap, p);
+	if (!status && ap->ht40)
+		p = put_ie(p, EID_WMM, wmm_ie, sizeof(wmm_ie));
 	if (ap->wpa)
 		p = put_rsn_ie(ap, p);
 	ap_send_mgmt(ap, (inic_u32)(p - tx_scratch), INIC_WIFI_TXF_ACK);
@@ -904,6 +977,8 @@ static void replay_inc(inic_u8 r[8])
 static inic_u32 ap_data_rate(const struct inic_ap *ap,
 			     const struct inic_ap_sta *s)
 {
+	if (ap->ht40)
+		return INIC_AP_TX_RATE_HT_MCS(7);
 	return (ap->band5 || (s && (s->flags & STA_F_OFDM))) ?
 	       INIC_AP_TX_RATE_OFDM_12M : 3u /* CCK 11M */;
 }
@@ -1084,13 +1159,14 @@ static void ap_eapol_send(struct inic_ap *ap, struct inic_ap_sta *s,
 {
 	static inic_u8 plain[LLC_SNAP_LEN + EAPOL_KEY_MAX];
 	inic_u8 *b = tx_scratch;
-	inic_u32 i, plen, flen;
+	inic_u32 i, hdrlen, plen, flen;
 
 	plen = LLC_SNAP_LEN + total;
+	hdrlen = ap->ht40 ? MGMT_HDR_LEN + 2 : MGMT_HDR_LEN;
 	if (plen > sizeof(plain) ||
-	    MGMT_HDR_LEN + 8 + plen + 8 > INIC_AP_FRAME_MAX)
+	    hdrlen + 8 + plen + 8 > INIC_AP_FRAME_MAX)
 		return;
-	b[0] = 0x08; /* data */
+	b[0] = ap->ht40 ? 0x88 : 0x08; /* QoS data when WMM is active */
 	b[1] = FC_FLAG_FROMDS | (protect ? FC_FLAG_PROT : 0);
 	b[2] = 0;
 	b[3] = 0;
@@ -1098,15 +1174,19 @@ static void ap_eapol_send(struct inic_ap *ap, struct inic_ap_sta *s,
 	inic_memcpy(b + 10, ap->mac, 6);
 	inic_memcpy(b + 16, ap->mac, 6);
 	ap_set_seq(ap, b);
+	if (ap->ht40) {
+		b[24] = 0; /* QoS control: TID 0 */
+		b[25] = 0;
+	}
 	for (i = 0; i < LLC_SNAP_LEN; i++)
 		plain[i] = (i < 6) ? (i < 2 ? 0xaa : (i == 2 ? 0x03 : 0x00)) :
 				    (i == 6 ? 0x88 : 0x8e);
 	inic_memcpy(plain + LLC_SNAP_LEN, e, total);
 	if (!protect) {
-		inic_memcpy(b + MGMT_HDR_LEN, plain, plen);
-		flen = MGMT_HDR_LEN + plen;
+		inic_memcpy(b + hdrlen, plain, plen);
+		flen = hdrlen + plen;
 	} else {
-		inic_u8 *ccmp = b + MGMT_HDR_LEN;
+		inic_u8 *ccmp = b + hdrlen;
 
 		for (i = 6; i > 0; i--) {
 			s->tx_pn[i - 1]++;
@@ -1121,10 +1201,10 @@ static void ap_eapol_send(struct inic_ap *ap, struct inic_ap_sta *s,
 		ccmp[5] = s->tx_pn[2];
 		ccmp[6] = s->tx_pn[1];
 		ccmp[7] = s->tx_pn[0];
-		if (inic_ccmp_encrypt(s->tk, s->tx_pn, b, MGMT_HDR_LEN, 0,
+		if (inic_ccmp_encrypt(s->tk, s->tx_pn, b, hdrlen, 0,
 				      plain, plen, ccmp + 8))
 			return;
-		flen = MGMT_HDR_LEN + 8 + plen + 8;
+		flen = hdrlen + 8 + plen + 8;
 	}
 	if (s->flags & STA_F_PS) {
 		/* Buffered unicast: the station fetches it with PS-Poll. */
@@ -1133,7 +1213,7 @@ static void ap_eapol_send(struct inic_ap *ap, struct inic_ap_sta *s,
 			ap->dropped++;
 			return;
 		}
-		ap_refresh_beacon(ap);
+		ap_tim_sync(ap);
 		ap->eapol_tx++;
 		return;
 	}
@@ -1617,7 +1697,7 @@ int inic_ap_tx_eth(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
 	const inic_u8 *dst;
 	struct inic_ap_sta *s = (struct inic_ap_sta *)0;
 	inic_u8 *b = tx_scratch;
-	inic_u32 rate, flags, total, plen, u;
+	inic_u32 rate, flags, total, plen, u, hdrlen;
 	int rc;
 
 	if (!ap->running)
@@ -1634,7 +1714,8 @@ int inic_ap_tx_eth(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
 			return -3;
 	}
 
-	b[0] = 0x08; /* data */
+	hdrlen = ap->ht40 ? MGMT_HDR_LEN + 2 : MGMT_HDR_LEN;
+	b[0] = ap->ht40 ? 0x88 : 0x08; /* QoS data when WMM is active */
 	b[1] = (inic_u8)(FC_FLAG_FROMDS | (ap->wpa ? FC_FLAG_PROT : 0));
 	b[2] = 0;
 	b[3] = 0;
@@ -1642,6 +1723,10 @@ int inic_ap_tx_eth(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
 	inic_memcpy(b + 10, ap->mac, 6);  /* TA = BSSID */
 	inic_memcpy(b + 16, eth + 6, 6);  /* SA */
 	ap_set_seq(ap, b);
+	if (ap->ht40) {
+		b[24] = 0; /* QoS control: TID 0 */
+		b[25] = 0;
+	}
 	plain[0] = 0xaa; /* LLC/SNAP */
 	plain[1] = 0xaa;
 	plain[2] = 0x03;
@@ -1654,11 +1739,11 @@ int inic_ap_tx_eth(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
 	plen = LLC_SNAP_LEN + (len - 14);
 
 	if (ap->wpa) {
-		inic_u8 *ccmp = b + MGMT_HDR_LEN;
+		inic_u8 *ccmp = b + hdrlen;
 		inic_u8 *pn;
 		const inic_u8 *key;
 
-		total = MGMT_HDR_LEN + 8 + plen + 8;
+		total = hdrlen + 8 + plen + 8;
 		if (total > INIC_AP_FRAME_MAX)
 			return -2;
 		if (s) {
@@ -1683,16 +1768,16 @@ int inic_ap_tx_eth(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
 		ccmp[5] = pn[2];
 		ccmp[6] = pn[1];
 		ccmp[7] = pn[0];
-		if (inic_ccmp_encrypt(key, pn, b, MGMT_HDR_LEN, 0,
+		if (inic_ccmp_encrypt(key, pn, b, hdrlen, 0,
 				      plain, plen, ccmp + 8)) {
 			ap->dropped++;
 			return -4;
 		}
 	} else {
-		total = MGMT_HDR_LEN + plen;
+		total = hdrlen + plen;
 		if (total > INIC_AP_FRAME_MAX)
 			return -2;
-		inic_memcpy(b + MGMT_HDR_LEN, plain, plen);
+		inic_memcpy(b + hdrlen, plain, plen);
 	}
 
 	if (s) {
@@ -1707,7 +1792,7 @@ int inic_ap_tx_eth(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
 			ap->dropped++;
 			return -4;
 		}
-		ap_refresh_beacon(ap);
+		ap_tim_sync(ap);
 		return 0;
 	}
 	if (!s && sta_any_ps(ap)) {
@@ -1716,7 +1801,7 @@ int inic_ap_tx_eth(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
 			ap->dropped++;
 			return -4;
 		}
-		ap_refresh_beacon(ap);
+		ap_tim_sync(ap);
 		return 0;
 	}
 	rc = ap->ops.tx ? ap->ops.tx(b, total, rate, flags) : -4;
@@ -1755,19 +1840,15 @@ static void rx_data(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
 	}
 	s->last_us = ap->now_us;
 	s->rx_frames++;
-	{
-		int was_ps = (s->flags & STA_F_PS) != 0;
-
-		if (flags & FC_FLAG_PM)
-			s->flags |= STA_F_PS;
-		else
-			s->flags &= (inic_u8)~STA_F_PS;
-		if (was_ps && !(s->flags & STA_F_PS)) {
-			sta_ps_flush(ap, s);
-			if (!sta_any_ps(ap))
-				group_flush(ap);
-			ap_refresh_beacon(ap);
-		}
+	/* Power Management bit: buffer frames while the station sleeps. */
+	if (flags & 0x10u) {
+		s->flags |= STA_F_PS;
+	} else if (s->flags & STA_F_PS) {
+		s->flags &= (inic_u8)~STA_F_PS;
+		sta_ps_flush(ap, s);
+		if (!sta_any_ps(ap) && ap->group_count)
+			group_flush(ap);
+		ap_tim_sync(ap);
 	}
 	if (sub & 0x04)
 		return; /* null/poll frames carry no data */
@@ -1913,7 +1994,7 @@ static void rx_pspoll(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
 	if (!s || s->state != INIC_AP_STA_ASSOC || !s->ps_count)
 		return;
 	sta_ps_send_one(ap, s);
-	ap_refresh_beacon(ap);
+	ap_tim_sync(ap);
 }
 
 void inic_ap_rx(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
@@ -2042,7 +2123,7 @@ void inic_ap_dtim(struct inic_ap *ap)
 	if (!ap->group_count)
 		return;
 	group_flush(ap);
-	ap_refresh_beacon(ap);
+	ap_tim_sync(ap);
 }
 
 int inic_ap_start(struct inic_ap *ap, inic_u32 channel, inic_u32 beacon_int,
@@ -2050,6 +2131,7 @@ int inic_ap_start(struct inic_ap *ap, inic_u32 channel, inic_u32 beacon_int,
 		  inic_u32 *beacon_int_out)
 {
 	inic_u32 n;
+	int width = INIC_WIFI_WIDTH_20;
 
 	if (!ssid || ssid_len == 0 || ssid_len > INIC_AP_MAX_SSID ||
 	    channel == 0 || channel > 255)
@@ -2062,8 +2144,13 @@ int inic_ap_start(struct inic_ap *ap, inic_u32 channel, inic_u32 beacon_int,
 	if ((flags & INIC_AP_F_WPA3) && !ap->wpa)
 		return -2;
 
+	if (flags & INIC_AP_F_HT40_MINUS)
+		width = INIC_WIFI_WIDTH_40_BELOW;
+	else if (flags & INIC_AP_F_HT40)
+		width = INIC_WIFI_WIDTH_40_ABOVE;
+
 	inic_ap_stop(ap);
-	if (ap->ops.set_channel && ap->ops.set_channel((int)channel))
+	if (ap->ops.set_channel && ap->ops.set_channel((int)channel, width))
 		return -3;
 
 	inic_memset(ap->sta, 0, sizeof(ap->sta));
@@ -2074,6 +2161,8 @@ int inic_ap_start(struct inic_ap *ap, inic_u32 channel, inic_u32 beacon_int,
 	ap->ssid_len = (inic_u8)ssid_len;
 	ap->hidden = (flags & INIC_AP_F_HIDDEN) ? 1 : 0;
 	ap->wpa3 = (flags & INIC_AP_F_WPA3) ? 1 : 0;
+	ap->ht40 = width != INIC_WIFI_WIDTH_20;
+	ap->ht40_minus = width == INIC_WIFI_WIDTH_40_BELOW;
 	ap->channel = channel;
 	ap->band5 = channel > 14;
 	ap->beacon_int = beacon_int;

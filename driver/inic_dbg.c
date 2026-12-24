@@ -57,6 +57,9 @@ module_param(eeprom, charp, 0444);
 MODULE_PARM_DESC(eeprom, "Optional 512-byte Wi-Fi EEPROM image to send to firmware");
 
 static struct net_device *inic_dev;
+static int inic_dev_mtu_saved = -1;
+/* Carry ETH_HLEN + inic_frame_hdr + INIC_MAX_PAYLOAD without fragmentation. */
+#define INIC_IF_MTU 1600
 static struct packet_type inic_ptype;
 static DEFINE_MUTEX(inic_tx_lock);
 static atomic_t tx_seq = ATOMIC_INIT(1);
@@ -280,8 +283,8 @@ static void sta_netdev_setup(struct net_device *dev)
 	ether_setup(dev);
 	dev->netdev_ops = &sta_netdev_ops;
 	/* STA_DATA payload is limited to INIC_MAX_PAYLOAD (4 + Ethernet). */
-	dev->mtu = 1000;
-	dev->max_mtu = 1000;
+	dev->mtu = 1500;
+	dev->max_mtu = 1500;
 }
 
 static int sta_netdev_init(void)
@@ -1084,6 +1087,10 @@ static void inic_fail_cleanup(void)
 		gpio_free(reset_gpio);
 		boot_gpio_owned = false;
 	}
+	if (inic_dev && inic_dev_mtu_saved >= 0) {
+		dev_set_mtu(inic_dev, inic_dev_mtu_saved);
+		inic_dev_mtu_saved = -1;
+	}
 	dev_put(inic_dev);
 	inic_dev = NULL;
 }
@@ -1100,6 +1107,15 @@ static int __init inic_dbg_init(void)
 	if (!inic_dev) {
 		pr_err("%s: interface %s not found\n", DRV_NAME, ifname);
 		return -ENODEV;
+	}
+	if (inic_dev->mtu < INIC_IF_MTU) {
+		int old_mtu = inic_dev->mtu;
+
+		if (dev_set_mtu(inic_dev, INIC_IF_MTU) == 0)
+			inic_dev_mtu_saved = old_mtu;
+		else
+			pr_warn("%s: could not raise %s MTU to %d\n",
+				DRV_NAME, inic_dev->name, INIC_IF_MTU);
 	}
 
 	inic_ptype.type = htons(INIC_ETHERTYPE);
@@ -1167,6 +1183,10 @@ static void __exit inic_dbg_exit(void)
 		gpio_set_value(reset_gpio, 1);
 		gpio_free(reset_gpio);
 		boot_gpio_owned = false;
+	}
+	if (inic_dev && inic_dev_mtu_saved >= 0) {
+		dev_set_mtu(inic_dev, inic_dev_mtu_saved);
+		inic_dev_mtu_saved = -1;
 	}
 	if (inic_dev)
 		dev_put(inic_dev);

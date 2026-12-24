@@ -140,6 +140,7 @@ static inic_u32 wifi_rfcsr0;
 static inic_u32 wifi_rfcsr1;
 static inic_u32 wifi_mac_status;
 static inic_u32 wifi_channel;
+static inic_u32 wifi_width;
 static inic_u32 wifi_rfcsr8;
 static inic_u32 wifi_rfcsr9;
 static inic_u32 wifi_bbp66;
@@ -942,13 +943,14 @@ void inic_wifi_band_select(int channel)
 		*gpio1_set = 1u;
 }
 
-int inic_wifi_set_channel(int channel)
+int inic_wifi_set_channel(int channel, int width)
 {
-	const struct wifi_channel_entry *entry = 0;
-	unsigned int i, count = sizeof(wifi_channels_3853) /
+	const struct wifi_channel_entry *entry = 0, *rf_entry = 0;
+	unsigned int i, j, count = sizeof(wifi_channels_3853) /
 				 sizeof(wifi_channels_3853[0]);
 	inic_u16 nic_conf0, nic_conf1;
 	int tx_chains, rx_chains, lna_gain = 0;
+	int ht40, ht40_minus, rf_channel;
 	inic_u8 pwr1, pwr2, pwr3, rfcsr, bbp;
 	unsigned int pwr_idx;
 	inic_u32 reg;
@@ -957,6 +959,10 @@ int inic_wifi_set_channel(int channel)
 		return -1;
 	if (!wifi_eeprom_loaded)
 		return -3;
+	if (width < 0 || width > (int)INIC_WIFI_WIDTH_40_BELOW)
+		return -2;
+	ht40 = width != INIC_WIFI_WIDTH_20;
+	ht40_minus = width == INIC_WIFI_WIDTH_40_BELOW;
 	for (i = 0; i < count; i++) {
 		if (wifi_channels_3853[i].channel == (inic_u16)channel) {
 			entry = &wifi_channels_3853[i];
@@ -964,6 +970,34 @@ int inic_wifi_set_channel(int channel)
 		}
 	}
 	if (!entry)
+		return -2;
+	if (ht40) {
+		int sec = channel + (ht40_minus ? -4 : 4);
+		int found = 0;
+
+		if (channel <= 14) {
+			if (channel > 13 || sec < 1 || sec > 13)
+				return -2;
+		} else {
+			for (j = 0; j < count; j++)
+				if (wifi_channels_3853[j].channel == (inic_u16)sec)
+					found = 1;
+			if (!found)
+				return -2;
+		}
+	}
+
+	/* The RF PLL tunes to the center channel (10 MHz from the primary). */
+	rf_channel = channel;
+	if (ht40)
+		rf_channel += ht40_minus ? -2 : 2;
+	for (j = 0; j < count; j++) {
+		if (wifi_channels_3853[j].channel == (inic_u16)rf_channel) {
+			rf_entry = &wifi_channels_3853[j];
+			break;
+		}
+	}
+	if (!rf_entry)
 		return -2;
 
 	inic_wifi_band_select(channel);
@@ -976,25 +1010,25 @@ int inic_wifi_set_channel(int channel)
 		rx_chains = 3;
 	if (tx_chains < 1 || tx_chains > 3)
 		tx_chains = 3;
-	wifi_lna_gain(channel, &lna_gain);
+		wifi_lna_gain(rf_channel, &lna_gain);
 
 	/* RT3883 BBP adjustment. */
-	bbp = (channel > 14) ? 0x48 : 0x38;
+	bbp = (rf_channel > 14) ? 0x48 : 0x38;
 	wifi_bbp_write_with_rx_chain(66, bbp, rx_chains);
 	wifi_bbp_write(69, 0x12);
-	wifi_bbp_write(70, channel <= 14 ? 0x0a : 0x00);
+	wifi_bbp_write(70, rf_channel <= 14 ? 0x0a : 0x00);
 	wifi_bbp_write(73, 0x10);
-	wifi_bbp_write(62, channel > 14 ? 0x1d : 0x2d);
-	wifi_bbp_write(63, channel > 14 ? 0x1d : 0x2d);
-	wifi_bbp_write(64, channel > 14 ? 0x1d : 0x2d);
+	wifi_bbp_write(62, rf_channel > 14 ? 0x1d : 0x2d);
+	wifi_bbp_write(63, rf_channel > 14 ? 0x1d : 0x2d);
+	wifi_bbp_write(64, rf_channel > 14 ? 0x1d : 0x2d);
 
-	/* RF3853 channel programming (HT20). */
-	wifi_rfcsr_write(6, channel <= 14 ? 0x40 :
-			    (channel < 132 ? 0x80 : 0x40));
-	wifi_rfcsr_write(8, entry->rf1);
-	wifi_rfcsr_write(9, entry->rf3);
-	wifi_rfcsr_write(11, channel <= 14 ? 0x46 : 0x48);
-	wifi_rfcsr_write(12, channel <= 14 ? 0x1a : 0x52);
+	/* RF3853 channel programming at the center channel. */
+	wifi_rfcsr_write(6, rf_channel <= 14 ? 0x40 :
+				    (rf_channel < 132 ? 0x80 : 0x40));
+	wifi_rfcsr_write(8, rf_entry->rf1);
+	wifi_rfcsr_write(9, rf_entry->rf3);
+	wifi_rfcsr_write(11, rf_channel <= 14 ? 0x46 : 0x48);
+	wifi_rfcsr_write(12, rf_channel <= 14 ? 0x1a : 0x52);
 	wifi_rfcsr_write(13, 0x12);
 
 	rfcsr = wifi_rfcsr_read(1);
@@ -1019,45 +1053,48 @@ int inic_wifi_set_channel(int channel)
 	wifi_freq_cal_mode1((inic_u8)(wifi_eeprom_read16(EEPROM_W_FREQ) & 0xff));
 
 	rfcsr = wifi_rfcsr_read(30);
-	rfcsr &= (inic_u8)~0x06;
+	if (ht40)
+		rfcsr |= 0x06;
+	else
+		rfcsr &= (inic_u8)~0x06;
 	wifi_rfcsr_write(30, rfcsr);
 
-	wifi_rfcsr_write(31, channel <= 14 ? 0xa0 : 0x80);
-	wifi_rfcsr_write(32, 0xd8);
-	wifi_rfcsr_write(34, channel <= 14 ? 0x3c : 0x20);
+	wifi_rfcsr_write(31, rf_channel <= 14 ? 0xa0 : 0x80);
+	wifi_rfcsr_write(32, ht40 ? 0x80 : 0xd8);
+	wifi_rfcsr_write(34, rf_channel <= 14 ? 0x3c : 0x20);
 
 	rfcsr = wifi_rfcsr_read(36);
-	if (channel <= 14)
+	if (rf_channel <= 14)
 		rfcsr |= RFCSR36_RF_BS;
 	else
 		rfcsr &= (inic_u8)~RFCSR36_RF_BS;
 	wifi_rfcsr_write(36, rfcsr);
 
-	if (channel <= 14)
+	if (rf_channel <= 14)
 		rfcsr = 0x23;
-	else if (channel < 100)
+	else if (rf_channel < 100)
 		rfcsr = 0x36;
-	else if (channel < 132)
+	else if (rf_channel < 132)
 		rfcsr = 0x32;
 	else
 		rfcsr = 0x30;
 	wifi_rfcsr_write(39, rfcsr);
 
-	wifi_rfcsr_write(44, channel <= 14 ? 0x93 : 0x9b);
-	if (channel <= 14)
+	wifi_rfcsr_write(44, rf_channel <= 14 ? 0x93 : 0x9b);
+	if (rf_channel <= 14)
 		rfcsr = 0xbb;
-	else if (channel < 100)
+	else if (rf_channel < 100)
 		rfcsr = 0xeb;
-	else if (channel < 132)
+	else if (rf_channel < 132)
 		rfcsr = 0xb3;
 	else
 		rfcsr = 0x9b;
 	wifi_rfcsr_write(45, rfcsr);
 
-	wifi_rfcsr_write(49, channel <= 14 ? 0x8e : 0x8a);
+	wifi_rfcsr_write(49, rf_channel <= 14 ? 0x8e : 0x8a);
 	wifi_rfcsr_write(50, 0x86);
-	wifi_rfcsr_write(51, channel <= 14 ? 0x75 : 0x51);
-	wifi_rfcsr_write(52, channel <= 14 ? 0x45 : 0x05);
+	wifi_rfcsr_write(51, rf_channel <= 14 ? 0x75 : 0x51);
+	wifi_rfcsr_write(52, rf_channel <= 14 ? 0x45 : 0x05);
 
 	/*
 	 * TX power from EEPROM, as the vendor image does: invalid bytes fall
@@ -1082,7 +1119,7 @@ int inic_wifi_set_channel(int channel)
 	wifi_rfcsr_write(54, wifi_rf_power_reg(pwr2, channel > 14));
 	wifi_rfcsr_write(55, wifi_rf_power_reg(pwr3, channel > 14));
 
-	wifi_rfcsr_write(57, channel <= 14 ? 0x6e : 0x3e);
+	wifi_rfcsr_write(57, rf_channel <= 14 ? 0x6e : 0x3e);
 
 	/* Enable RF tuning and wait for VCO calibration. */
 	rfcsr = wifi_rfcsr_read(3);
@@ -1110,7 +1147,7 @@ int inic_wifi_set_channel(int channel)
 			((inic_u8)(rx_chains - 1) << 3));
 	wifi_bbp_write(3, bbp);
 
-	if (channel <= 14) {
+	if (rf_channel <= 14) {
 		if (nic_conf1 & 0x0004) { /* EXTERNAL_LNA_2G */
 			wifi_bbp_write(82, 0x62);
 			wifi_bbp_write(82, 0x62);
@@ -1136,6 +1173,8 @@ int inic_wifi_set_channel(int channel)
 		reg |= 0x00000002u; /* TX_BAND_CFG_A */
 	else
 		reg |= 0x00000004u; /* TX_BAND_CFG_BG */
+	if (ht40_minus)
+		reg |= 0x00000001u; /* TX_BAND_CFG_HT40_MINUS */
 	inic_wifi_reg_write(REG_TX_BAND_CFG, reg);
 
 	/* TX/RX antenna pin configuration. */
@@ -1151,23 +1190,28 @@ int inic_wifi_set_channel(int channel)
 		inic_wifi_reg_write(REG_TX_PWR_CFG_0 + (inic_u32)(4 * i), reg);
 	}
 
-	/* RT3883 AGC init and HT20 bandwidth. */
-	wifi_bbp_write(105, 0x34);
-	if (channel <= 14)
+	/* RT3883 AGC init and bandwidth. */
+	wifi_bbp_write(105, ht40 ? 0x04 : 0x34);
+	if (rf_channel <= 14)
 		reg = (inic_u32)(0x2e + lna_gain);
 	else
 		reg = (inic_u32)(0x20 + (lna_gain * 5) / 3);
 	wifi_bbp_write_with_rx_chain(66, (inic_u8)reg, rx_chains);
 	wifi_delay_us(1200);
 
-	/* HT20 on RT3883: restore the RF/baseband control value. */
-	wifi_bbp_write(105, 0x34);
+	/* Restore the RF/baseband control value for the chosen width. */
+	wifi_bbp_write(105, ht40 ? 0x04 : 0x34);
 
 	bbp = wifi_bbp_read(4);
-	bbp &= (inic_u8)~0x18u; /* BBP4_BANDWIDTH = 0 (HT20) */
+	bbp &= (inic_u8)~0x18u;
+	if (ht40)
+		bbp |= 0x10u; /* BBP4_BANDWIDTH = 2 (40 MHz) */
 	wifi_bbp_write(4, bbp);
 	bbp = wifi_bbp_read(3);
-	bbp &= (inic_u8)~0x20u; /* BBP3_HT40_MINUS = 0 */
+	if (ht40_minus)
+		bbp |= 0x20u; /* BBP3_HT40_MINUS = 1 */
+	else
+		bbp &= (inic_u8)~0x20u;
 	wifi_bbp_write(3, bbp);
 
 	wifi_delay_us(1200);
@@ -1177,6 +1221,7 @@ int inic_wifi_set_channel(int channel)
 	(void)reg;
 
 	wifi_channel = (inic_u32)channel;
+	wifi_width = (inic_u32)width;
 	wifi_rfcsr8 = wifi_rfcsr_read(8);
 	wifi_rfcsr9 = wifi_rfcsr_read(9);
 	wifi_rfcsr1 = wifi_rfcsr_read(1);
@@ -1268,7 +1313,7 @@ int inic_wifi_tx(const struct inic_wifi_tx_req *req, const inic_u8 *frame,
 	volatile inic_u32 *d;
 	volatile inic_u8 *wi, *buf;
 	inic_u32 idx, phys_wi, phys_buf, word0, word1, phymode, mcs, ack;
-	inic_u32 i, dtx, fifo = 0;
+	inic_u32 i, dtx, fifo = 0, frame_len;
 
 	if (!wifi_inited)
 		return -1;
@@ -1278,18 +1323,57 @@ int inic_wifi_tx(const struct inic_wifi_tx_req *req, const inic_u8 *frame,
 		return -4;
 
 	idx = wifi_tx_idx;
+	/* Wait only briefly for the next ring slot; never block the main loop. */
+	dtx = idx;
+	for (i = 0; i < 200; i++) {
+		dtx = inic_wifi_reg_read(REG_TX_DTX_IDX2);
+		if (dtx == idx)
+			break;
+		wifi_delay(10);
+	}
+	if (dtx != idx) {
+		inic_memset(rsp, 0, sizeof(*rsp));
+		rsp->status = -3;
+		rsp->dtx = dtx;
+		return 0;
+	}
 	d = wifi_dma_url(wifi_tx_desc[idx]);
 	wi = wifi_dma_url8(wifi_tx_wi[idx]);
 	buf = wifi_dma_url8(wifi_tx_buf[idx]);
 	phys_wi = wifi_dma_phys(wifi_tx_wi[idx]);
 	phys_buf = wifi_dma_phys(wifi_tx_buf[idx]);
 
-	for (i = 0; i < len; i++)
-		buf[i] = frame[i];
+	frame_len = len;
+	{
+		inic_u32 hdrlen = 24, pad = 0;
+
+		if ((frame[0] & 0x0c) == 0x08) {
+			if (frame[0] & 0x80) /* QoS data */
+				hdrlen += 2;
+			if ((frame[1] & 0x03) == 0x03) /* ToDS and FromDS */
+				hdrlen += 6;
+			if ((frame[0] & 0x80) && (frame[1] & 0x80))
+				hdrlen += 4; /* Order: HT control */
+		}
+		if (len > hdrlen && len + 3 <= WIFI_TX_BUF_SIZE)
+			pad = (0u - hdrlen) & 3u;
+		if (len + pad > WIFI_TX_BUF_SIZE)
+			return -2;
+		for (i = 0; i < hdrlen && i < len; i++)
+			buf[i] = frame[i];
+		for (i = hdrlen; i < hdrlen + pad; i++)
+			buf[i] = 0;
+		for (i = hdrlen; i < len; i++)
+			buf[i + pad] = frame[i];
+		len += pad;
+	}
 	for (i = 0; i < 16; i++)
 		wi[i] = 0;
 
-	if (req->rate < 4) {
+	if (req->rate & 0x80u) {
+		phymode = 2; /* HT mixed mode */
+		mcs = req->rate & 0x7f;
+	} else if (req->rate < 4) {
 		phymode = 0; /* CCK */
 		mcs = req->rate & 0x7f;
 	} else {
@@ -1302,10 +1386,12 @@ int inic_wifi_tx(const struct inic_wifi_tx_req *req, const inic_u8 *frame,
 
 	/* TXWI word 0: PHYMODE, MCS, TX_OP=3 (backoff), TS (TSF timestamp). */
 	word0 = (phymode << 30) | (mcs << 16) | (3u << 8);
+	if (wifi_width != INIC_WIFI_WIDTH_20)
+		word0 |= 1u << 23; /* BW_40: duplicate legacy / send HT at 40 MHz */
 	if (req->flags & INIC_WIFI_TXF_TS)
 		word0 |= 1u << 3;
-	/* TXWI word 1: ACK, length, RESERVED_WCID (0xff), PID_MGMT (5). */
-	word1 = ack | (0xffu << 8) | ((len & 0x0fff) << 16) | (5u << 28);
+	/* TXWI word 1: ACK, logical length (no L2 pad), WCID (0xff), PID_MGMT. */
+	word1 = ack | (0xffu << 8) | ((frame_len & 0x0fff) << 16) | (5u << 28);
 	wi[0] = (inic_u8)word0;
 	wi[1] = (inic_u8)(word0 >> 8);
 	wi[2] = (inic_u8)(word0 >> 16);
@@ -1324,22 +1410,11 @@ int inic_wifi_tx(const struct inic_wifi_tx_req *req, const inic_u8 *frame,
 	wifi_tx_idx = (idx + 1) % WIFI_TX_RING;
 	inic_wifi_reg_write(REG_TX_CTX_IDX2, wifi_tx_idx);
 
-	dtx = idx;
-	for (i = 0; i < 20000; i++) {
-		dtx = inic_wifi_reg_read(REG_TX_DTX_IDX2);
-		if (dtx == wifi_tx_idx)
-			break;
-		wifi_delay(10);
-	}
-	for (i = 0; i < 100; i++) {
-		fifo = inic_wifi_reg_read(REG_TX_STA_FIFO);
-		if (fifo & TX_STA_FIFO_VALID)
-			break;
-		wifi_delay(10);
-	}
-
+	/* Transmit asynchronously: hardware retries on its own. */
+	dtx = inic_wifi_reg_read(REG_TX_DTX_IDX2);
+	fifo = inic_wifi_reg_read(REG_TX_STA_FIFO);
 	inic_memset(rsp, 0, sizeof(*rsp));
-	rsp->status = (dtx == wifi_tx_idx) ? 0 : -3;
+	rsp->status = 0;
 	rsp->dtx = dtx;
 	rsp->tx_fifo = fifo;
 	return 0;
@@ -1389,17 +1464,18 @@ int inic_wifi_rx(struct inic_wifi_rx_rsp *rsp, inic_u8 *frame, inic_u32 maxlen)
 	if (len > maxlen)
 		len = maxlen;
 
-	/* Remove 2/4-byte L2 padding between header and payload. */
+	/* Remove L2 padding between the 802.11 header and payload. */
 	if (d[3] & 0x4000u) {
 		hdrlen = 24;
 		if (len >= 2) {
 			inic_u8 fc0 = buf[0];
-			if ((fc0 & 0x0c) == 0x08) /* data */
-				hdrlen += 2;
-			if (fc0 & 0x80)
-				hdrlen += 2;
-			if (fc0 & 0x03)
-				hdrlen += 2;
+
+			if ((fc0 & 0x0c) == 0x08) { /* data frame */
+				if (fc0 & 0x80) /* QoS data: QoS control field */
+					hdrlen += 2;
+				if ((fc0 & 0x80) && (buf[1] & 0x80))
+					hdrlen += 4; /* Order: HT control field */
+			}
 		}
 		if (hdrlen > 0 && hdrlen < len) {
 			pad = (0u - hdrlen) & 3u;
@@ -1408,17 +1484,11 @@ int inic_wifi_rx(struct inic_wifi_rx_rsp *rsp, inic_u8 *frame, inic_u32 maxlen)
 		}
 	}
 	for (i = 0; i < len; i++) {
-		if (pad && i >= hdrlen) {
-			if (i + pad < len)
-				frame[i] = buf[i + pad];
-			else
-				frame[i] = buf[i];
-		} else {
+		if (pad && i >= hdrlen)
+			frame[i] = buf[i + pad];
+		else
 			frame[i] = buf[i];
-		}
 	}
-	if (pad)
-		len -= pad;
 
 	/* Re-arm the RX descriptor and advance the ring. */
 	d[1] = 0;
@@ -1471,6 +1541,8 @@ int inic_wifi_beacon_set(const inic_u8 *frame, inic_u32 len,
 	word0 = (1u << 3) | (3u << 8);
 	if (band5)
 		word0 |= 1u << 30; /* OFDM 6 Mbit/s */
+	if (wifi_width != INIC_WIFI_WIDTH_20)
+		word0 |= 1u << 23; /* BW_40 */
 	/* PACKETID_QUEUE=QID_BCN(15)&3, PACKETID_ENTRY=1, NSEQ, WCID=0xff. */
 	word1 = (7u << 28) | (1u << 1) | (0xffu << 8) |
 		((len & 0x0fffu) << 16);
@@ -1503,6 +1575,34 @@ int inic_wifi_beacon_set(const inic_u8 *frame, inic_u32 len,
 	SETF(reg, BCN_TIME_CFG_TBTT_ENABLE, 1);
 	SETF(reg, BCN_TIME_CFG_BEACON_GEN, 1);
 	inic_wifi_reg_write(RT_R_BCN_TIME_CFG, reg);
+	return 0;
+}
+
+/* Patch TIM bytes in the live beacon template; TBTT keeps running. */
+int inic_wifi_beacon_tim(inic_u32 off, const inic_u8 *data, inic_u32 len)
+{
+	inic_u32 base, start, end, addr, i;
+
+	if (!wifi_inited || !data || !len || off + len > WIFI_BEACON_SLOT_SIZE)
+		return -1;
+	base = wifi_beacon_base(0) + WIFI_TXWI_SIZE;
+	start = (base + off) & ~3u;
+	end = (base + off + len + 3u) & ~3u;
+	for (addr = start; addr < end; addr += 4) {
+		inic_u32 reg = inic_wifi_reg_read(addr);
+
+		for (i = 0; i < 4; i++) {
+			inic_u32 pos = addr + i;
+
+			if (pos >= base + off && pos < base + off + len) {
+				inic_u32 sh = (pos & 3u) * 8u;
+
+				reg = (reg & ~(0xffu << sh)) |
+				      ((inic_u32)data[pos - (base + off)] << sh);
+			}
+		}
+		inic_wifi_reg_write(addr, reg);
+	}
 	return 0;
 }
 

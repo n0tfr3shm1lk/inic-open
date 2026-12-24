@@ -19,7 +19,7 @@
 #define INIC_ETHERTYPE       0x88B5
 #define INIC_FRAME_MAGIC     0x494E4943u /* "INIC" little-endian */
 #define INIC_PROTO_VERSION   1
-#define INIC_MAX_PAYLOAD     1024
+#define INIC_MAX_PAYLOAD     1536
 
 enum inic_msg_type {
 	INIC_MSG_HELLO      = 1,
@@ -221,9 +221,13 @@ struct inic_wifi_channel_rsp {
 } __packed;
 
 /*
- * Access point (legacy 802.11b/g or 802.11a rates), open, WPA2-PSK or
- * WPA3-Personal (SAE, PMF required) with CCMP when AP_START carries a
- * passphrase; INIC_AP_F_WPA3 selects WPA3.
+ * Access point (802.11b/g/a rates, optional HT40 with HT IEs), open,
+ * WPA2-PSK or WPA3-Personal (SAE, PMF required) with CCMP when AP_START
+ * carries a passphrase; INIC_AP_F_WPA3 selects WPA3.
+ * INIC_AP_F_HT40 enables 40 MHz with the secondary channel 4 above the
+ * primary channel; INIC_AP_F_HT40_MINUS puts it 4 below (2.4 GHz only
+ * for the minus case, channel 1..13; 5 GHz channels must have the pair
+ * channel 4 away in the channel table).
  *
  * Two radios can run an AP at the same time: radio 0 is the RT3883 5 GHz
  * radio, radio 1 is the RT5392L 2.4 GHz radio. Each AP_* request names the
@@ -240,15 +244,24 @@ struct inic_wifi_channel_rsp {
  *            (adapter -> host: unsolicited RSP frame, seq 0, payload is
  *            u32 radio + the Ethernet frame received from a station)
  *
- * Ethernet frames are limited by INIC_MAX_PAYLOAD (1024 bytes), so the
- * effective MTU through AP_DATA is lower than 1500.
+ * Ethernet frames are limited by INIC_MAX_PAYLOAD (1536 bytes); AP_DATA
+ * carries u32 radio + frame, so frames up to 1532 bytes fit, enough for a
+ * 1500-byte IP MTU (1514-byte Ethernet frame).
  */
 #define INIC_AP_MAX_SSID    32u
 #define INIC_AP_MAX_STA     16u
 #define INIC_AP_PASS_MAX    63u /* WPA2 passphrase: 8..63 bytes */
 #define INIC_AP_F_HIDDEN    0x00000001u /* empty SSID in beacons */
 #define INIC_AP_F_WPA3      0x00000002u /* WPA3-Personal (SAE + PMF), needs pass */
-#define INIC_AP_DATA_MAX    INIC_MAX_PAYLOAD
+#define INIC_AP_F_HT40      0x00000004u /* 40 MHz, secondary channel above */
+#define INIC_AP_F_HT40_MINUS 0x00000008u /* 40 MHz, secondary channel below */
+#define INIC_AP_HT40_MASK   (INIC_AP_F_HT40 | INIC_AP_F_HT40_MINUS)
+
+/* Channel width values for WIFI_CHANNEL and the radio hooks. */
+#define INIC_WIFI_WIDTH_20       0u
+#define INIC_WIFI_WIDTH_40_ABOVE 1u
+#define INIC_WIFI_WIDTH_40_BELOW 2u
+#define INIC_AP_DATA_MAX    (INIC_MAX_PAYLOAD - 4u)
 #define INIC_AP_RADIO0      0u
 #define INIC_AP_RADIO1      1u
 #define INIC_AP_RADIO_AUTO  0xffffffffu

@@ -98,10 +98,10 @@ static int ap_port_tx(int n, const inic_u8 *frame, inic_u32 len, inic_u32 rate,
 	return rc ? rc : rsp.status;
 }
 
-static int ap_port_set_channel(int n, int channel)
+static int ap_port_set_channel(int n, int channel, int width)
 {
-	return (g_port[n].radio == 1) ? inic_wifi53_set_channel(channel) :
-					inic_wifi_set_channel(channel);
+	return (g_port[n].radio == 1) ? inic_wifi53_set_channel(channel, width) :
+					inic_wifi_set_channel(channel, width);
 }
 
 static int ap_port_beacon_set(int n, const inic_u8 *frame, inic_u32 len,
@@ -114,6 +114,14 @@ static int ap_port_beacon_set(int n, const inic_u8 *frame, inic_u32 len,
 
 	p->tbtt_seen = 0; /* wait for a real TBTT, not the reload */
 	return rc;
+}
+
+static int ap_port_beacon_tim(int n, inic_u32 off, const inic_u8 *data,
+			      inic_u32 len)
+{
+	return (g_port[n].radio == 1) ?
+		inic_wifi53_beacon_tim(off, data, len) :
+		inic_wifi_beacon_tim(off, data, len);
 }
 
 static void ap_port_beacon_stop(int n)
@@ -139,16 +147,19 @@ static void ap_port_to_host(int n, const inic_u8 *eth, inic_u32 len)
 #define AP_PORT_OPS(N)								\
 static int ap_tx##N(const inic_u8 *f, inic_u32 l, inic_u32 r, inic_u32 fl)	\
 { return ap_port_tx(N, f, l, r, fl); }					\
-static int ap_chan##N(int ch) { return ap_port_set_channel(N, ch); }		\
+static int ap_chan##N(int ch, int w) { return ap_port_set_channel(N, ch, w); }	\
 static int ap_bcn##N(const inic_u8 *f, inic_u32 l, inic_u32 i, int b5)	\
-{ return ap_port_beacon_set(N, f, l, i, b5); }				\
-static void ap_bcnstop##N(void) { ap_port_beacon_stop(N); }			\
+{ return ap_port_beacon_set(N, f, l, i, b5); }					\
+static int ap_bcntim##N(inic_u32 o, const inic_u8 *d, inic_u32 l)	\
+{ return ap_port_beacon_tim(N, o, d, l); }					\
+static void ap_bcnstop##N(void) { ap_port_beacon_stop(N); }					\
 static void ap_host##N(const inic_u8 *e, inic_u32 l)			\
 { ap_port_to_host(N, e, l); }						\
 static const struct inic_ap_ops ap_ops##N = {				\
 	.set_channel = ap_chan##N,						\
 	.tx = ap_tx##N,							\
 	.beacon_set = ap_bcn##N,						\
+	.beacon_tim = ap_bcntim##N,						\
 	.beacon_stop = ap_bcnstop##N,						\
 	.to_host = ap_host##N,							\
 };
@@ -171,7 +182,7 @@ static void sta_port_to_host(int n, const inic_u8 *eth, inic_u32 len)
 #define STA_PORT_OPS(N)							\
 static int sta_tx##N(const inic_u8 *f, inic_u32 l, inic_u32 r, inic_u32 fl)	\
 { return ap_port_tx(N, f, l, r, fl); }					\
-static int sta_chan##N(int ch) { return ap_port_set_channel(N, ch); }		\
+static int sta_chan##N(int ch) { return ap_port_set_channel(N, ch, INIC_WIFI_WIDTH_20); } \
 static void sta_host##N(const inic_u8 *e, inic_u32 l)				\
 { sta_port_to_host(N, e, l); }						\
 static const struct inic_sta_ops sta_ops##N = {				\

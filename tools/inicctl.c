@@ -315,7 +315,7 @@ int main(int argc, char **argv)
 
 	if (argc < 2) {
 		fprintf(stderr,
-			"usage: %s ping [text] | hello | wifi [radio] | wifi-init [radio] | channel <n> [radio] | eeprom2 <file> | tx <hex> [rate] [flags] | rx [tries] | ap-start <ch> <ssid> [hidden] [tu] [radio0|radio1] [pass <passphrase>] [rekey <sec>] | ap-stop [radio0|radio1] | ap-status [radio0|radio1] | ap-data [radio0|radio1] <hex_eth> | sta-start <ch> <ssid> [radio0|radio1] [passphrase] | sta-stop [radio0|radio1] | sta-status [radio0|radio1] | sta-data [radio0|radio1] <hex_eth> | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
+							"usage: %s ping [text] | hello | wifi [radio] | wifi-init [radio] | channel <n> [radio] [ht40|ht40-] | eeprom2 <file> | tx <hex> [rate] [flags] | rx [tries] | ap-start <ch> <ssid> [hidden] [wpa3] [ht40|ht40-] [tu] [radio0|radio1] [pass <passphrase>] [rekey <sec>] | ap-stop [radio0|radio1] | ap-status [radio0|radio1] | ap-data [radio0|radio1] <hex_eth> | sta-start <ch> <ssid> [radio0|radio1] [passphrase] | sta-stop [radio0|radio1] | sta-status [radio0|radio1] | sta-data [radio0|radio1] <hex_eth> | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
 			argv[0]);
 		return 2;
 	}
@@ -545,21 +545,35 @@ int main(int argc, char **argv)
 	}
 
 	if (strcmp(cmd, "channel") == 0) {
-		unsigned long ch;
+		unsigned long ch, width = INIC_WIFI_WIDTH_20;
 		unsigned int radio;
 		int rc;
 
 		if (argc < 3) {
-			fprintf(stderr, "usage: %s channel <n> [radio]\n", argv[0]);
+			fprintf(stderr, "usage: %s channel <n> [radio] [ht40|ht40-]\n", argv[0]);
 			close(fd);
 			return 2;
 		}
 		ch = strtoul(argv[2], NULL, 0);
 		radio = argc >= 4 ? strtoul(argv[3], NULL, 0) : 0;
+		if (argc >= 5) {
+			if (strcmp(argv[4], "ht40") == 0)
+				width = INIC_WIFI_WIDTH_40_ABOVE;
+			else if (strcmp(argv[4], "ht40-") == 0)
+				width = INIC_WIFI_WIDTH_40_BELOW;
+			else
+				width = strtoul(argv[4], NULL, 0);
+		}
+		if (width > INIC_WIFI_WIDTH_40_BELOW) {
+			fprintf(stderr, "width must be ht40, ht40- or 0..2\n");
+			close(fd);
+			return 2;
+		}
 		buf[0] = INIC_MSG_WIFI_CHANNEL;
 		inic_put_le32(buf + 1, (unsigned int)ch);
 		inic_put_le32(buf + 5, radio);
-		if (write(fd, buf, 9) != 9) {
+		inic_put_le32(buf + 9, (unsigned int)width);
+		if (write(fd, buf, 13) != 13) {
 			perror("write");
 			close(fd);
 			return 1;
@@ -580,7 +594,7 @@ int main(int argc, char **argv)
 
 		if (argc < 4) {
 			fprintf(stderr,
-				"usage: %s ap-start <channel> <ssid> [hidden] [wpa3] [beacon_tu] [radio0|radio1] [pass <passphrase>] [rekey <sec>]\n",
+				"usage: %s ap-start <channel> <ssid> [hidden] [wpa3] [ht40|ht40-] [beacon_tu] [radio0|radio1] [pass <passphrase>] [rekey <sec>]\n",
 				argv[0]);
 			close(fd);
 			return 2;
@@ -602,6 +616,14 @@ int main(int argc, char **argv)
 			}
 			if (strcmp(argv[i], "wpa3") == 0) {
 				flags |= INIC_AP_F_WPA3;
+				continue;
+			}
+			if (strcmp(argv[i], "ht40") == 0) {
+				flags |= INIC_AP_F_HT40;
+				continue;
+			}
+			if (strcmp(argv[i], "ht40-") == 0) {
+				flags |= INIC_AP_F_HT40_MINUS;
 				continue;
 			}
 			if (strcmp(argv[i], "pass") == 0) {

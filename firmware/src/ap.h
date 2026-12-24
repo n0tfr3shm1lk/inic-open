@@ -17,18 +17,20 @@
  * (192.168.4.1/24, leases 192.168.4.10..17), WPA2-PSK with CCMP and
  * WPA3-Personal (SAE group 19, PMF required, IGTK KDE) with CCMP
  * (4-way handshake, group key, software AES/CCMP/CMAC in crypto.c).
- * Not supported: WEP/TKIP/WPA, 802.11w BIP/SA Query, HT/VHT.
+ * Optional HT40 (40 MHz) with HT Capabilities/Operation IEs.
+ * Not supported: WEP/TKIP/WPA, 802.11w BIP/SA Query, VHT.
  */
 
 #define INIC_AP_TX_RATE_CCK_1M   0u /* inic_wifi_tx rate codes */
 #define INIC_AP_TX_RATE_OFDM_6M  4u
 #define INIC_AP_TX_RATE_OFDM_12M 6u
+#define INIC_AP_TX_RATE_HT_MCS(n) (0x80u | ((n) & 0x7fu)) /* HT mix, BW from radio width */
 
 #define INIC_AP_BEACON_DEFAULT_TU 100u
 #define INIC_AP_BEACON_MIN_TU     20u
 #define INIC_AP_BEACON_MAX_TU     1000u
 
-#define INIC_AP_FRAME_MAX 1100u /* largest frame the AP builds */
+#define INIC_AP_FRAME_MAX 1600u /* largest frame the AP builds (MTU 1500 + WPA) */
 #define INIC_AP_PS_DEPTH  4u    /* buffered frames per sleeping station */
 #define INIC_AP_GROUP_DEPTH 4u  /* buffered group frames (until DTIM) */
 #define INIC_AP_STA_TIMEOUT_US 300000000u /* station inactivity timeout */
@@ -86,8 +88,8 @@ struct inic_ap_sta {
 };
 
 struct inic_ap_ops {
-	/* Tune the radio; returns 0 on success. */
-	int (*set_channel)(int channel);
+	/* Tune the radio; width is INIC_WIFI_WIDTH_*; returns 0 on success. */
+	int (*set_channel)(int channel, int width);
 	/*
 	 * Send one frame. rate is an inic_wifi_tx rate code, flags are
 	 * INIC_WIFI_TXF_*. Returns 0 on success.
@@ -97,6 +99,8 @@ struct inic_ap_ops {
 	/* Install the beacon template and start hardware beaconing. */
 	int (*beacon_set)(const inic_u8 *frame, inic_u32 len,
 			  inic_u32 interval_tu, int band5);
+	/* Update the TIM element in the installed beacon without a reload. */
+	int (*beacon_tim)(inic_u32 off, const inic_u8 *data, inic_u32 len);
 	void (*beacon_stop)(void);
 	/* Deliver an Ethernet frame received from a station. */
 	void (*to_host)(const inic_u8 *eth, inic_u32 len);
@@ -110,6 +114,8 @@ struct inic_ap {
 	inic_u8  hidden;
 	inic_u8  wpa;      /* 1 if a passphrase was configured */
 	inic_u8  wpa3;     /* 1 for WPA3-Personal (SAE + PMF) */
+	inic_u8  ht40;     /* 1 for 40 MHz (HT40) */
+	inic_u8  ht40_minus; /* 1 if the secondary channel is below */
 	inic_u8  pass_len;
 	inic_u8  pass[64];
 	inic_u8  pmk[32];

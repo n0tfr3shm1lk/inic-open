@@ -117,6 +117,7 @@ static inic_u32 wifi53_eeprom_loaded;
 static inic_u32 wifi53_inited;
 static inic_s32 wifi53_init_status;
 static inic_u32 wifi53_channel;
+static inic_u32 wifi53_width;
 static inic_u32 wifi53_bbp_version;
 static inic_u32 wifi53_rfcsr0;
 static inic_u32 wifi53_rfcsr1;
@@ -685,7 +686,7 @@ int inic_wifi53_tx(const struct inic_wifi_tx_req *req, const inic_u8 *frame,
 	volatile inic_u32 *d;
 	volatile inic_u8 *wi, *buf;
 	inic_u32 idx, phys_wi, phys_buf, word0, word1, phymode, mcs, ack;
-	inic_u32 i, dtx, fifo = 0;
+	inic_u32 i, dtx, fifo = 0, frame_len;
 
 	if (!wifi53_inited)
 		return -1;
@@ -695,18 +696,56 @@ int inic_wifi53_tx(const struct inic_wifi_tx_req *req, const inic_u8 *frame,
 		return -4;
 
 	idx = wifi53_tx_idx;
+	dtx = idx;
+	for (i = 0; i < 200; i++) {
+		dtx = r53_read(REG_TX_DTX_IDX2);
+		if (dtx == idx)
+			break;
+		wifi53_delay(10);
+	}
+	if (dtx != idx) {
+		inic_memset(rsp, 0, sizeof(*rsp));
+		rsp->status = -3;
+		rsp->dtx = dtx;
+		return 0;
+	}
 	d = r53_dma_url(wifi53_tx_desc[idx]);
 	wi = r53_dma_url8(wifi53_tx_wi[idx]);
 	buf = r53_dma_url8(wifi53_tx_buf[idx]);
 	phys_wi = r53_dma_phys(wifi53_tx_wi[idx]);
 	phys_buf = r53_dma_phys(wifi53_tx_buf[idx]);
 
-	for (i = 0; i < len; i++)
-		buf[i] = frame[i];
+	frame_len = len;
+	{
+		inic_u32 hdrlen = 24, pad = 0;
+
+		if ((frame[0] & 0x0c) == 0x08) {
+			if (frame[0] & 0x80) /* QoS data */
+				hdrlen += 2;
+			if ((frame[1] & 0x03) == 0x03) /* ToDS and FromDS */
+				hdrlen += 6;
+			if ((frame[0] & 0x80) && (frame[1] & 0x80))
+				hdrlen += 4; /* Order: HT control */
+		}
+		if (len > hdrlen && len + 3 <= WIFI53_TX_BUF_SIZE)
+			pad = (0u - hdrlen) & 3u;
+		if (len + pad > WIFI53_TX_BUF_SIZE)
+			return -2;
+		for (i = 0; i < hdrlen && i < len; i++)
+			buf[i] = frame[i];
+		for (i = hdrlen; i < hdrlen + pad; i++)
+			buf[i] = 0;
+		for (i = hdrlen; i < len; i++)
+			buf[i + pad] = frame[i];
+		len += pad;
+	}
 	for (i = 0; i < 16; i++)
 		wi[i] = 0;
 
-	if (req->rate < 4) {
+	if (req->rate & 0x80u) {
+		phymode = 2; /* HT mixed mode */
+		mcs = req->rate & 0x7f;
+	} else if (req->rate < 4) {
 		phymode = 0;
 		mcs = req->rate & 0x7f;
 	} else {
@@ -718,9 +757,11 @@ int inic_wifi53_tx(const struct inic_wifi_tx_req *req, const inic_u8 *frame,
 	ack = req->flags & INIC_WIFI_TXF_ACK;
 
 	word0 = (phymode << 30) | (mcs << 16) | (3u << 8);
+	if (wifi53_width != INIC_WIFI_WIDTH_20)
+		word0 |= 1u << 23; /* BW_40: duplicate legacy / send HT at 40 MHz */
 	if (req->flags & INIC_WIFI_TXF_TS)
 		word0 |= 1u << 3;
-	word1 = ack | (0xffu << 8) | ((len & 0x0fff) << 16) | (5u << 28);
+	word1 = ack | (0xffu << 8) | ((frame_len & 0x0fff) << 16) | (5u << 28);
 	wi[0] = (inic_u8)word0;
 	wi[1] = (inic_u8)(word0 >> 8);
 	wi[2] = (inic_u8)(word0 >> 16);
@@ -738,22 +779,10 @@ int inic_wifi53_tx(const struct inic_wifi_tx_req *req, const inic_u8 *frame,
 	wifi53_tx_idx = (idx + 1) % WIFI53_TX_RING;
 	r53_write(REG_TX_CTX_IDX2, wifi53_tx_idx);
 
-	dtx = idx;
-	for (i = 0; i < 20000; i++) {
-		dtx = r53_read(REG_TX_DTX_IDX2);
-		if (dtx == wifi53_tx_idx)
-			break;
-		wifi53_delay(10);
-	}
-	for (i = 0; i < 100; i++) {
-		fifo = r53_read(REG_TX_STA_FIFO);
-		if (fifo & TX_STA_FIFO_VALID)
-			break;
-		wifi53_delay(10);
-	}
-
+	dtx = r53_read(REG_TX_DTX_IDX2);
+	fifo = r53_read(REG_TX_STA_FIFO);
 	inic_memset(rsp, 0, sizeof(*rsp));
-	rsp->status = (dtx == wifi53_tx_idx) ? 0 : -3;
+	rsp->status = 0;
 	rsp->dtx = dtx;
 	rsp->tx_fifo = fifo;
 	return 0;
@@ -801,15 +830,17 @@ int inic_wifi53_rx(struct inic_wifi_rx_rsp *rsp, inic_u8 *frame, inic_u32 maxlen
 	if (len > maxlen)
 		len = maxlen;
 
-	if (d[3] & 0x4000u) {		hdrlen = 24;
+	/* Remove L2 padding between the 802.11 header and payload. */
+	if (d[3] & 0x4000u) {
+		hdrlen = 24;
 		if (len >= 2) {
 			inic_u8 fc0 = buf[0];
-			if ((fc0 & 0x0c) == 0x08) {
-				hdrlen += 2;
-				if (fc0 & 0x80)
+
+			if ((fc0 & 0x0c) == 0x08) { /* data frame */
+				if (fc0 & 0x80) /* QoS data: QoS control field */
 					hdrlen += 2;
-				if (fc0 & 0x03)
-					hdrlen += 2;
+				if ((fc0 & 0x80) && (buf[1] & 0x80))
+					hdrlen += 4; /* Order: HT control field */
 			}
 		}
 		if (hdrlen > 0 && hdrlen < len) {
@@ -819,17 +850,11 @@ int inic_wifi53_rx(struct inic_wifi_rx_rsp *rsp, inic_u8 *frame, inic_u32 maxlen
 		}
 	}
 	for (i = 0; i < len; i++) {
-		if (pad && i >= hdrlen) {
-			if (i + pad < len)
-				frame[i] = buf[i + pad];
-			else
-				frame[i] = buf[i];
-		} else {
+		if (pad && i >= hdrlen)
+			frame[i] = buf[i + pad];
+		else
 			frame[i] = buf[i];
-		}
 	}
-	if (pad)
-		len -= pad;
 
 	d[1] = 0;
 	__asm__ __volatile__("sync" ::: "memory");
@@ -866,6 +891,8 @@ int inic_wifi53_beacon_set(const inic_u8 *frame, inic_u32 len,
 	r53_write(REG_BCN_TIME_CFG, reg);
 
 	word0 = (1u << 3); /* TS; TXOP = HTTXOP (0), as mainline does for beacons */
+	if (wifi53_width != INIC_WIFI_WIDTH_20)
+		word0 |= 1u << 23; /* BW_40 */
 	word1 = (7u << 28) | (1u << 1) | (0xffu << 8) |
 		((len & 0x0fffu) << 16);
 
@@ -893,6 +920,34 @@ int inic_wifi53_beacon_set(const inic_u8 *frame, inic_u32 len,
 	reg |= BCN_TIME_CFG_TICKING | (3u << 17) |
 	       BCN_TIME_CFG_TBTT_ENABLE | BCN_TIME_CFG_BEACON_GEN;
 	r53_write(REG_BCN_TIME_CFG, reg);
+	return 0;
+}
+
+/* Patch TIM bytes in the live beacon template; TBTT keeps running. */
+int inic_wifi53_beacon_tim(inic_u32 off, const inic_u8 *data, inic_u32 len)
+{
+	inic_u32 base, start, end, addr, i;
+
+	if (!wifi53_inited || !data || !len || off + len > WIFI53_BEACON_SLOT_SIZE)
+		return -1;
+	base = rt5392_beacon_base(0) + WIFI53_TXWI_SIZE;
+	start = (base + off) & ~3u;
+	end = (base + off + len + 3u) & ~3u;
+	for (addr = start; addr < end; addr += 4) {
+		inic_u32 reg = r53_read(addr);
+
+		for (i = 0; i < 4; i++) {
+			inic_u32 pos = addr + i;
+
+			if (pos >= base + off && pos < base + off + len) {
+				inic_u32 sh = (pos & 3u) * 8u;
+
+				reg = (reg & ~(0xffu << sh)) |
+				      ((inic_u32)data[pos - (base + off)] << sh);
+			}
+		}
+		r53_write(addr, reg);
+	}
 	return 0;
 }
 
@@ -1117,21 +1172,36 @@ static inic_u32 r53_tx_pin_cfg(int channel, int tx_chains, int rx_chains)
 	return tx_pin;
 }
 
-int inic_wifi53_set_channel(int channel)
+int inic_wifi53_set_channel(int channel, int width)
 {
 	const struct wifi53_channel *entry = 0;
 	unsigned int i;
 	inic_u16 nic0;
 	inic_u8 rfcsr, txpwr;
-	int tx_chains, rx_chains;
+	int tx_chains, rx_chains, ht40, ht40_minus, rf_channel;
 	inic_u32 reg, lna_gain;
 
 	if (!wifi53_inited)
 		return -1;
 	if (channel < 1 || channel > 14)
 		return -2;
+	if (width < 0 || width > (int)INIC_WIFI_WIDTH_40_BELOW)
+		return -2;
+	ht40 = width != INIC_WIFI_WIDTH_20;
+	ht40_minus = width == INIC_WIFI_WIDTH_40_BELOW;
+	if (ht40) {
+		int sec = channel + (ht40_minus ? -4 : 4);
+
+		/* 2.4 GHz HT40 is defined for channels 1..13 only. */
+		if (channel > 13 || sec < 1 || sec > 13)
+			return -2;
+	}
+	/* The RF PLL tunes to the center channel (10 MHz from the primary). */
+	rf_channel = channel;
+	if (ht40)
+		rf_channel += ht40_minus ? -2 : 2;
 	for (i = 0; i < sizeof(wifi53_channels) / sizeof(wifi53_channels[0]); i++) {
-		if (wifi53_channels[i].channel == (inic_u16)channel) {
+		if (wifi53_channels[i].channel == (inic_u16)rf_channel) {
 			entry = &wifi53_channels[i];
 			break;
 		}
@@ -1173,9 +1243,9 @@ int inic_wifi53_set_channel(int channel)
 	r53_freq_cal_mode1((inic_u8)(r53_eeprom_read16(E53_W_FREQ) & 0xff));
 
 	r53_rfcsr_read(30);
-	r53_rfcsr_write(30, 0x10);
+	r53_rfcsr_write(30, ht40 ? 0x16 : 0x10);
 	r53_rfcsr_read(30);
-	r53_rfcsr_write(30, 0x10);
+	r53_rfcsr_write(30, ht40 ? 0x16 : 0x10);
 	r53_rfcsr_read(3);
 	r53_rfcsr_write(3, 0x88);
 
@@ -1247,12 +1317,27 @@ int inic_wifi53_set_channel(int channel)
 		for (j = 0; j < sizeof(bbp_fix) / sizeof(bbp_fix[0]); j++)
 			r53_bbp_write(bbp_fix[j].reg, bbp_fix[j].val);
 	}
+
+	/* Bandwidth setting after the vendor channel sequence (mainline order). */
+	rfcsr = r53_bbp_read(4);
+	rfcsr = (inic_u8)(rfcsr & ~0x18u);
+	if (ht40)
+		rfcsr |= 0x10u; /* BBP4_BANDWIDTH = 2 (40 MHz) */
+	r53_bbp_write(4, rfcsr);
+	rfcsr = r53_bbp_read(3);
+	if (ht40_minus)
+		rfcsr |= 0x20u; /* BBP3_HT40_MINUS = 1 */
+	else
+		rfcsr &= (inic_u8)~0x20u;
+	r53_bbp_write(3, rfcsr);
 	wifi53_delay_us(1200);
 
 	/* Band selection and antenna pins. */
 	reg = r53_read(REG_TX_BAND_CFG);
 	reg &= ~0x7u;
 	reg |= 0x4u; /* BG */
+	if (ht40_minus)
+		reg |= 0x1u; /* TX_BAND_CFG_HT40_MINUS */
 	r53_write(REG_TX_BAND_CFG, reg);
 	r53_write(REG_TX_PIN_CFG, r53_tx_pin_cfg(channel, tx_chains, rx_chains));
 
@@ -1268,6 +1353,7 @@ int inic_wifi53_set_channel(int channel)
 	(void)reg;
 
 	wifi53_channel = (inic_u32)channel;
+	wifi53_width = (inic_u32)width;
 	wifi53_rfcsr8 = r53_rfcsr_read(8);
 	wifi53_rfcsr9 = r53_rfcsr_read(9);
 	wifi53_rfcsr1 = r53_rfcsr_read(1);
