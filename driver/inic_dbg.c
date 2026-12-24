@@ -196,7 +196,7 @@ static void sta_deliver_rx(const u8 *eth, u32 len)
 	    len > INIC_AP_DATA_MAX)
 		return;
 	if (!sta_mac_set) {
-		ether_addr_copy(sta_dev->dev_addr, eth);
+		eth_hw_addr_set(sta_dev, eth);
 		sta_mac_set = true;
 	}
 	/* Do not feed back frames that the AP echoed from our own TX. */
@@ -293,11 +293,14 @@ static int sta_netdev_init(void)
 	if (!dev)
 		return -ENOMEM;
 	if (sta_mac) {
-		if (inic_parse_mac(sta_mac, dev->dev_addr) != 0) {
+		u8 mac[6];
+
+		if (inic_parse_mac(sta_mac, mac) != 0) {
 			pr_err("%s: bad sta_mac %s\n", DRV_NAME, sta_mac);
 			free_netdev(dev);
 			return -EINVAL;
 		}
+		eth_hw_addr_set(dev, mac);
 		sta_mac_set = true;
 	} else {
 		eth_hw_addr_random(dev);
