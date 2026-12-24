@@ -75,6 +75,7 @@ static const inic_u8 rsn_ie_ccmp_psk[] = {
 };
 
 static void sta_wpa_start(struct inic_ap *ap, struct inic_ap_sta *s);
+static inic_u32 rng_seed_ctr;
 
 /* Minimal DHCPv4 server: fixed /24 for stations attached to this BSS. */
 #define INIC_AP_DHCP_BOOTP_LEN 240u
@@ -734,34 +735,90 @@ static inic_u32 ap_data_rate(const struct inic_ap *ap,
 	       INIC_AP_TX_RATE_OFDM_12M : 3u /* CCK 11M */;
 }
 
-static void make_anonce(struct inic_ap *ap, struct inic_ap_sta *s)
-{
-	inic_u8 buf[64], h[20];
-	inic_u32 i = 0;
+/* ---- entropy pool for nonces and GTK ------------------------------- */
 
-	ap->nonce_ctr++;
-	inic_memcpy(buf + i, ap->mac, 6); i += 6;
-	inic_memcpy(buf + i, s->mac, 6); i += 6;
-	inic_memcpy(buf + i, &ap->nonce_ctr, 4); i += 4;
-	inic_memcpy(buf + i, &ap->now_us, 4); i += 4;
-	inic_memcpy(buf + i, ap->pmk, 32); i += 32;
-	inic_sha1(buf, i, h);
-	inic_memcpy(s->anonce, h, 20);
-	inic_sha1(h, 20, h);
-	inic_memcpy(s->anonce + 20, h, 12);
+/* Mix one word into the entropy pool. */
+static void rng_add(struct inic_ap *ap, inic_u32 v)
+{
+	inic_u32 x = ap->rng[0] ^ v ^ (ap->rng_ctr++ * 2654435761u);
+	inic_u32 i;
+
+	for (i = 0; i < 8; i++) {
+		x ^= x << 13;
+		x ^= x >> 17;
+		x ^= x << 5;
+		ap->rng[i] = ((ap->rng[i] << 7) | (ap->rng[i] >> 25)) ^ x;
+	}
 }
 
-static void make_gtk(struct inic_ap *ap)
+/* Seed the pool from the BSS parameters and a process counter. */
+static void rng_seed(struct inic_ap *ap)
 {
-	inic_u8 buf[64], h[20];
-	inic_u32 i = 0;
+	inic_u32 i;
 
-	inic_memcpy(buf + i, ap->pmk, 32); i += 32;
-	inic_memcpy(buf + i, ap->mac, 6); i += 6;
-	inic_memcpy(buf + i, ap->ssid, ap->ssid_len); i += ap->ssid_len;
-	inic_sha1(buf, i, h);
-	inic_memcpy(ap->gtk, h, 16);
-	ap->gtk_keyid = 1;
+	rng_seed_ctr++;
+	for (i = 0; i < 8; i++)
+		ap->rng[i] = 0x9e3779b9u * (i + 1) ^
+			     ((inic_u32)ap->mac[i % 6] << (8 * (i & 3))) ^
+			     ((inic_u32)ap->ssid[i % ap->ssid_len] << (i & 7));
+	ap->rng_ctr = rng_seed_ctr;
+	rng_add(ap, rng_seed_ctr);
+	rng_add(ap, ap->now_us);
+	rng_add(ap, ap->nonce_ctr);
+}
+
+/* Fill out with SHA-1 output of the pool; len is 1..32 bytes. */
+static void rng_bytes(struct inic_ap *ap, inic_u8 *out, inic_u32 len)
+{
+	inic_u8 buf[40], h[20];
+	inic_u32 i;
+
+	while (len) {
+		inic_u32 n = len > 20 ? 20 : len;
+
+		for (i = 0; i < 8; i++)
+			inic_memcpy(buf + i * 4, &ap->rng[i], 4);
+		ap->rng_ctr++;
+		inic_memcpy(buf + 32, &ap->rng_ctr, 4);
+		inic_memcpy(buf + 36, &ap->now_us, 4);
+		inic_sha1(buf, 40, h);
+		for (i = 0; i < 5; i++) {
+			inic_u32 w;
+
+			inic_memcpy(&w, h + i * 4, 4);
+			ap->rng[i] ^= w;
+		}
+		inic_memcpy(out, h, n);
+		out += n;
+		len -= n;
+	}
+}
+
+static void make_anonce(struct inic_ap *ap, struct inic_ap_sta *s)
+{
+	ap->nonce_ctr++;
+	rng_add(ap, ap->nonce_ctr);
+	rng_bytes(ap, s->anonce, 32);
+}
+
+static void new_gtk(struct inic_ap *ap, inic_u8 out[16])
+{
+	rng_bytes(ap, out, 16);
+}
+
+/* Append the GTK KDE (24 bytes: 00-0f-ac:1, key id, reserved, GTK). */
+static inic_u8 *put_gtk_kde(struct inic_ap *ap, inic_u8 *p)
+{
+	*p++ = 0xdd;
+	*p++ = 22;
+	*p++ = 0x00;
+	*p++ = 0x0f;
+	*p++ = 0xac;
+	*p++ = 0x01;
+	*p++ = (inic_u8)(ap->gtk_keyid & 3);
+	*p++ = 0;
+	inic_memcpy(p, ap->gtk, 16);
+	return p + 16;
 }
 
 static void derive_ptk(struct inic_ap *ap, struct inic_ap_sta *s)
@@ -788,9 +845,9 @@ static void derive_ptk(struct inic_ap *ap, struct inic_ap_sta *s)
 }
 
 static inic_u32 eapol_format(struct inic_ap_sta *s, inic_u8 *e,
-			     inic_u16 key_info, const inic_u8 *replay,
-			     const inic_u8 *nonce, const inic_u8 *kd,
-			     inic_u32 kdlen, int add_mic)
+			     inic_u16 key_info, inic_u16 key_len,
+			     const inic_u8 *replay, const inic_u8 *nonce,
+			     const inic_u8 *kd, inic_u32 kdlen, int add_mic)
 {
 	inic_u8 hash[20];
 	inic_u32 total;
@@ -803,7 +860,7 @@ static inic_u32 eapol_format(struct inic_ap_sta *s, inic_u8 *e,
 	put_be16(e + 2, 95 + kdlen);
 	e[4] = 2; /* RSN key descriptor */
 	put_be16(e + 5, key_info);
-	put_be16(e + 7, 16); /* CCMP key length */
+	put_be16(e + 7, key_len); /* key length (16 for pairwise CCMP) */
 	inic_memcpy(e + 9, replay, 8);
 	if (nonce)
 		inic_memcpy(e + 17, nonce, 32);
@@ -878,7 +935,7 @@ static void ap_send_msg1(struct inic_ap *ap, struct inic_ap_sta *s)
 	inic_u8 e[128];
 	inic_u32 total;
 
-	total = eapol_format(s, e, 0x008a, s->replay, s->anonce,
+	total = eapol_format(s, e, 0x008a, 16, s->replay, s->anonce,
 			     (const inic_u8 *)0, 0, 0);
 	if (total)
 		ap_eapol_send(ap, s, e, total, 0);
@@ -895,6 +952,8 @@ static void sta_wpa_start(struct inic_ap *ap, struct inic_ap_sta *s)
 	inic_memset(s->tx_pn, 0, sizeof(s->tx_pn));
 	inic_memset(s->rx_pn, 0, sizeof(s->rx_pn));
 	inic_memset(s->gtk_rx_pn, 0, sizeof(s->gtk_rx_pn));
+	s->gtk_wait = 0;
+	s->gtk_retries = 0;
 	make_anonce(ap, s);
 	replay_inc(s->replay);
 	s->wpa_state = INIC_AP_WPA_WAIT_M2;
@@ -910,16 +969,7 @@ static void ap_send_msg3(struct inic_ap *ap, struct inic_ap_sta *s,
 	inic_u32 plen, total;
 
 	p = put_rsn_ie(p);
-	*p++ = 0xdd; /* GTK KDE: 00-0f-ac:1 */
-	*p++ = 22;
-	*p++ = 0x00;
-	*p++ = 0x0f;
-	*p++ = 0xac;
-	*p++ = 0x01;
-	*p++ = (inic_u8)(ap->gtk_keyid & 3);
-	*p++ = 0;
-	inic_memcpy(p, ap->gtk, 16);
-	p += 16;
+	p = put_gtk_kde(ap, p);
 	plen = (inic_u32)(p - plain);
 	if (plen & 7) {
 		/*
@@ -936,11 +986,30 @@ static void ap_send_msg3(struct inic_ap *ap, struct inic_ap_sta *s,
 		return;
 	if (new_replay)
 		replay_inc(s->replay);
-	total = eapol_format(s, e, 0x13ca, s->replay, s->anonce,
+	total = eapol_format(s, e, 0x13ca, 16, s->replay, s->anonce,
 			     wrapped, plen + 8, 1);
 	if (total)
 		ap_eapol_send(ap, s, e, total, 0);
 	s->wpa_retry_us = ap->now_us;
+}
+
+/* Group key handshake message 1 (GTK KDE, encrypted key data, MIC). */
+static void ap_send_group_msg1(struct inic_ap *ap, struct inic_ap_sta *s)
+{
+	inic_u8 kde[32], wrapped[40], e[160], zero[32];
+	inic_u8 *p = kde;
+	inic_u32 kdlen, total;
+
+	p = put_gtk_kde(ap, p);
+	kdlen = (inic_u32)(p - kde); /* 24 bytes, already whole blocks */
+	if (inic_aes_wrap(s->kek, kde, kdlen, wrapped))
+		return;
+	inic_memset(zero, 0, sizeof(zero));
+	total = eapol_format(s, e, 0x1382, 0, ap->gtk_replay, zero,
+			     wrapped, kdlen + 8, 1);
+	if (total)
+		ap_eapol_send(ap, s, e, total, 0);
+	s->gtk_retry_us = ap->now_us;
 }
 
 static int eapol_mic_ok(const struct inic_ap_sta *s, const inic_u8 *p,
@@ -1014,6 +1083,49 @@ static void ap_handle_msg4(struct inic_ap_sta *s, const inic_u8 *p,
 	}
 }
 
+static void ap_handle_group_msg2(struct inic_ap *ap, struct inic_ap_sta *s,
+				 const inic_u8 *p, inic_u32 len)
+{
+	inic_u16 ki;
+
+	if (len < 99)
+		return;
+	ki = (inic_u16)(((inic_u16)p[5] << 8) | p[6]);
+	if ((ki & 7) != 2 || (ki & 0x0008))
+		return;
+	if (!(ki & 0x0100) || (ki & 0x0080)) /* MIC set, ACK clear */
+		return;
+	if (s->wpa_state != INIC_AP_WPA_READY || !s->gtk_wait)
+		return;
+	if (inic_memcmp(p + 9, ap->gtk_replay, 8) != 0)
+		return;
+	if (!eapol_mic_ok(s, p, len))
+		return;
+	s->gtk_wait = 0;
+}
+
+/* Generate a new GTK, switch key id and send group message 1. */
+static void ap_group_rekey(struct inic_ap *ap)
+{
+	inic_u32 i;
+
+	ap->rekey_last_us = ap->now_us;
+	ap->gtk_keyid = (ap->gtk_keyid == 1) ? 2 : 1;
+	new_gtk(ap, ap->gtk);
+	inic_memset(ap->gtk_tx_pn, 0, sizeof(ap->gtk_tx_pn));
+	replay_inc(ap->gtk_replay);
+	for (i = 0; i < INIC_AP_MAX_STA; i++) {
+		struct inic_ap_sta *s = &ap->sta[i];
+
+		if (!s->state || s->wpa_state != INIC_AP_WPA_READY)
+			continue;
+		s->gtk_wait = 1;
+		s->gtk_retries = 0;
+		inic_memset(s->gtk_rx_pn, 0, sizeof(s->gtk_rx_pn));
+		ap_send_group_msg1(ap, s);
+	}
+}
+
 static void ap_eapol_rx(struct inic_ap *ap, struct inic_ap_sta *s,
 			const inic_u8 *p, inic_u32 len)
 {
@@ -1028,10 +1140,14 @@ static void ap_eapol_rx(struct inic_ap *ap, struct inic_ap_sta *s,
 	if (elen > len || elen < 99)
 		return;
 	ki = (inic_u16)(((inic_u16)p[5] << 8) | p[6]);
-	if ((ki & 7) != 2 || !(ki & 0x0008))
+	if ((ki & 7) != 2)
 		return;
 	if (!(ki & 0x0100))
 		return; /* stations never send message 1 */
+	if (!(ki & 0x0008)) { /* group key handshake */
+		ap_handle_group_msg2(ap, s, p, elen);
+		return;
+	}
 	if (ki & 0x0200)
 		ap_handle_msg4(s, p, elen);
 	else
@@ -1569,6 +1685,8 @@ void inic_ap_rx(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
 
 	if (!ap->running || len < 10 || (f[0] & 0x03))
 		return;
+	rng_add(ap, len + (inic_u32)f[4] + ((inic_u32)f[10] << 8) +
+		((inic_u32)f[16] << 16) + ap->now_us);
 	type = (inic_u8)((f[0] >> 2) & 0x03);
 	if (type == FC_TYPE_MGMT)
 		rx_mgmt(ap, f, len);
@@ -1584,6 +1702,7 @@ void inic_ap_init(struct inic_ap *ap, const struct inic_ap_ops *ops,
 		  const inic_u8 mac[6])
 {
 	inic_memset(ap, 0, sizeof(*ap));
+	ap->rekey_interval_us = INIC_AP_REKEY_DEFAULT_US;
 	if (ops)
 		inic_memcpy(&ap->ops, ops, sizeof(ap->ops));
 	inic_memcpy(ap->mac, mac, 6);
@@ -1602,6 +1721,17 @@ int inic_ap_set_pass(struct inic_ap *ap, const inic_u8 *pass, inic_u32 len)
 	inic_memcpy(ap->pass, pass, len);
 	ap->pass_len = (inic_u8)len;
 	ap->wpa = 1;
+	return 0;
+}
+
+int inic_ap_set_rekey(struct inic_ap *ap, inic_u32 sec)
+{
+	if (sec == 0)
+		ap->rekey_interval_us = INIC_AP_REKEY_DEFAULT_US;
+	else if (sec > 86400u)
+		return -2;
+	else
+		ap->rekey_interval_us = sec * 1000000u;
 	return 0;
 }
 
@@ -1627,6 +1757,7 @@ void inic_ap_tick(struct inic_ap *ap, inic_u32 now_us)
 	if (!ap->running)
 		return;
 	ap->now_us = now_us;
+	rng_add(ap, now_us);
 
 	/* Inactivity timeouts. */
 	for (i = 0; i < INIC_AP_MAX_STA; i++) {
@@ -1645,6 +1776,13 @@ void inic_ap_tick(struct inic_ap *ap, inic_u32 now_us)
 			else
 				ap_send_msg3(ap, s, 0);
 		}
+		if (ap->wpa && s->gtk_wait &&
+		    (inic_u32)(now_us - s->gtk_retry_us) >=
+		    INIC_AP_WPA_RETRY_US &&
+		    s->gtk_retries < INIC_AP_WPA_RETRIES) {
+			s->gtk_retries++;
+			ap_send_group_msg1(ap, s);
+		}
 		if ((inic_u32)(now_us - s->last_us) > INIC_AP_STA_TIMEOUT_US) {
 			if (s->state == INIC_AP_STA_ASSOC)
 				send_deauth(ap, s->mac, REASON_INACTIVITY);
@@ -1654,6 +1792,9 @@ void inic_ap_tick(struct inic_ap *ap, inic_u32 now_us)
 	}
 	if (changed)
 		ap_refresh_beacon(ap);
+	if (ap->wpa && ap->rekey_interval_us &&
+	    (inic_u32)(now_us - ap->rekey_last_us) >= ap->rekey_interval_us)
+		ap_group_rekey(ap);
 }
 
 void inic_ap_dtim(struct inic_ap *ap)
@@ -1699,10 +1840,17 @@ int inic_ap_start(struct inic_ap *ap, inic_u32 channel, inic_u32 beacon_int,
 	ap->eapol_rx = 0;
 	ap->nonce_ctr = 0;
 	inic_memset(ap->gtk_tx_pn, 0, sizeof(ap->gtk_tx_pn));
+	inic_memset(ap->gtk_replay, 0, sizeof(ap->gtk_replay));
+	/* Above the pairwise replay counter (1..2): wpa_supplicant
+	 * rejects group messages with a lower replay value. */
+	ap->gtk_replay[7] = 0x10;
+	ap->rekey_last_us = ap->now_us;
 	if (ap->wpa) {
 		inic_pbkdf2_sha1(ap->pass, ap->pass_len, ap->ssid,
 				 ap->ssid_len, 4096, ap->pmk);
-		make_gtk(ap);
+		rng_seed(ap);
+		ap->gtk_keyid = 1;
+		new_gtk(ap, ap->gtk);
 	}
 
 	n = inic_ap_build_beacon(ap, beacon_scratch, sizeof(beacon_scratch), 0,

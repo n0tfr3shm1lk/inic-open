@@ -32,13 +32,15 @@ EasyBox 904 xDSL) і нового драйвера для неї.
   open-автентифікація, асоціація, міст 802.11 <-> Ethernet, power-save
   буферизація (TIM, відповідь на PS-Poll), DTIM-буферизація group-трафіку,
   таймаути неактивних станцій, WPA2-PSK/CCMP (4-way handshake, GTK,
+  груповий rekey за таймером, пул ентропії для ANonce/GTK,
   софтове шифрування в `crypto.c`), повідомлення
   `AP_START`/`AP_STOP`/`AP_STATUS`/`AP_DATA`, команди `inicctl ap-*` і
   DHCP/ARP/ICMP для шлюзу 192.168.4.1.
   Дивіться `docs/protocol.md`, розділ «Точка доступу». HT поки що немає.
   На EasyBox перевірено AP на 5 ГГц (відкрита мережа, power save, DTIM)
   і на 2.4 ГГц на OpenWrt 25.12 з нашим драйвером: WPA2-PSK/CCMP з
-  ноутбуком (Intel 7265) — handshake, DHCP 192.168.4.10, ping 10/10.
+  ноутбуком (Intel 7265) — handshake, DHCP 192.168.4.10, ping 10/10;
+  груповий rekey (rekey 10 с) і power save — ping 10/10 до і після rekey.
 - мінімальний 802.11 клієнт (STA) (`firmware/src/sta.c`): Open System
   auth, асоціація, дані ToDS/FromDS, відкрита мережа або WPA2-PSK (CCMP) з
   софтовим handshake і шифруванням (`firmware/src/crypto.c`); повідомлення

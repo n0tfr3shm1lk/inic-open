@@ -186,8 +186,8 @@ STA_PORT_OPS(1)
 static int ap_glue_start(int radio, inic_u32 channel, inic_u32 beacon_int,
 			 inic_u32 flags, const inic_u8 *ssid,
 			 inic_u32 ssid_len, const inic_u8 *pass,
-			 inic_u32 pass_len, inic_u8 bssid[6],
-			 inic_u32 *beacon_int_out)
+			 inic_u32 pass_len, inic_u32 rekey_sec,
+			 inic_u8 bssid[6], inic_u32 *beacon_int_out)
 {
 	struct ap_port *p;
 	inic_u8 mac[6];
@@ -215,6 +215,8 @@ static int ap_glue_start(int radio, inic_u32 channel, inic_u32 beacon_int,
 	}
 	inic_ap_init(&p->ap, (p->radio == 1) ? &ap_ops1 : &ap_ops0, mac);
 	if (inic_ap_set_pass(&p->ap, pass, pass_len))
+		return -2;
+	if (inic_ap_set_rekey(&p->ap, rekey_sec))
 		return -2;
 	rc = inic_ap_start(&p->ap, channel, beacon_int, flags, ssid, ssid_len,
 			   beacon_int_out);

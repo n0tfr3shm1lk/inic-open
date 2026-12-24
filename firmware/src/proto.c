@@ -447,7 +447,7 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 		inic_u8 bssid[6];
 		const inic_u8 *pass = 0;
 		inic_u32 channel, bint, aflags, slen, bint_out = 0;
-		inic_u32 pass_len = 0;
+		inic_u32 pass_len = 0, rekey_sec = 0;
 		inic_s32 status;
 		int radio = -1;
 
@@ -467,6 +467,8 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 			    (pass_len && plen < 56u + pass_len))
 				pass_len = 0xffffffffu;
 		}
+		if (plen >= 124u)
+			rekey_sec = inic_get_le32(pay + 120u);
 		inic_memset(bssid, 0, sizeof(bssid));
 		if (slen == 0 || slen > INIC_AP_MAX_SSID || radio == -2 ||
 		    pass_len == 0xffffffffu || (pass_len && pass_len < 8))
@@ -475,7 +477,7 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 			status = p->ap_start(radio, channel, bint, aflags,
 					     pay + 16, slen,
 					     pass_len ? pass : 0, pass_len,
-					     bssid, &bint_out);
+					     rekey_sec, bssid, &bint_out);
 		inic_memset(&rsp, 0, sizeof(rsp));
 		rsp.status = status;
 		rsp.channel = channel;

@@ -261,6 +261,8 @@ struct inic_ap_start_req {
 	/* Optional WPA2-PSK extension; requests without it are open. */
 	inic_u32 pass_len;   /* 0 = open network, else 8..63 */
 	inic_u8  pass[64];
+	/* Optional group key rekey period in seconds; 0 = default (3600). */
+	inic_u32 rekey_sec;
 } __packed;
 
 struct inic_ap_start_rsp {

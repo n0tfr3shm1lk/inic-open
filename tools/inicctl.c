@@ -315,7 +315,7 @@ int main(int argc, char **argv)
 
 	if (argc < 2) {
 		fprintf(stderr,
-			"usage: %s ping [text] | hello | wifi [radio] | wifi-init [radio] | channel <n> [radio] | eeprom2 <file> | tx <hex> [rate] [flags] | rx [tries] | ap-start <ch> <ssid> [hidden] [tu] [radio0|radio1] [pass <passphrase>] | ap-stop [radio0|radio1] | ap-status [radio0|radio1] | ap-data [radio0|radio1] <hex_eth> | sta-start <ch> <ssid> [radio0|radio1] [passphrase] | sta-stop [radio0|radio1] | sta-status [radio0|radio1] | sta-data [radio0|radio1] <hex_eth> | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
+			"usage: %s ping [text] | hello | wifi [radio] | wifi-init [radio] | channel <n> [radio] | eeprom2 <file> | tx <hex> [rate] [flags] | rx [tries] | ap-start <ch> <ssid> [hidden] [tu] [radio0|radio1] [pass <passphrase>] [rekey <sec>] | ap-stop [radio0|radio1] | ap-status [radio0|radio1] | ap-data [radio0|radio1] <hex_eth> | sta-start <ch> <ssid> [radio0|radio1] [passphrase] | sta-stop [radio0|radio1] | sta-status [radio0|radio1] | sta-data [radio0|radio1] <hex_eth> | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
 			argv[0]);
 		return 2;
 	}
@@ -574,12 +574,13 @@ int main(int argc, char **argv)
 		unsigned long ch, bi = 0, flags = 0;
 		unsigned int radio = INIC_AP_RADIO_AUTO;
 		size_t slen, pass_len = 0;
+		unsigned long rekey = 0;
 		const char *pass = NULL;
 		int rc;
 
 		if (argc < 4) {
 			fprintf(stderr,
-				"usage: %s ap-start <channel> <ssid> [hidden] [beacon_tu] [radio0|radio1] [pass <passphrase>]\n",
+				"usage: %s ap-start <channel> <ssid> [hidden] [beacon_tu] [radio0|radio1] [pass <passphrase>] [rekey <sec>]\n",
 				argv[0]);
 			close(fd);
 			return 2;
@@ -615,6 +616,15 @@ int main(int argc, char **argv)
 				}
 				continue;
 			}
+			if (strcmp(argv[i], "rekey") == 0) {
+				if (i + 1 >= argc) {
+					fprintf(stderr, "rekey needs seconds\n");
+					close(fd);
+					return 2;
+				}
+				rekey = strtoul(argv[++i], NULL, 0);
+				continue;
+			}
 			r = ap_radio_arg(argv[i], &given);
 			if (given)
 				radio = r;
@@ -632,6 +642,7 @@ int main(int argc, char **argv)
 		inic_put_le32(buf + 53, (unsigned int)pass_len);
 		if (pass_len)
 			memcpy(buf + 57, pass, pass_len);
+		inic_put_le32(buf + 121, (unsigned int)rekey);
 		if (write(fd, buf, 1 + sizeof(struct inic_ap_start_req)) !=
 		    (ssize_t)(1 + sizeof(struct inic_ap_start_req))) {
 			perror("write");

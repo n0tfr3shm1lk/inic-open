@@ -32,6 +32,7 @@
 #define INIC_AP_STA_TIMEOUT_US 300000000u /* station inactivity timeout */
 #define INIC_AP_WPA_RETRY_US 1000000u /* resend handshake message after */
 #define INIC_AP_WPA_RETRIES  5u
+#define INIC_AP_REKEY_DEFAULT_US 3600000u /* group key rekey interval */
 
 /* 802.11 status / reason codes used here. */
 #define IEEE80211_STATUS_SUCCESS        0u
@@ -72,6 +73,9 @@ struct inic_ap_sta {
 	inic_u8  rx_pn[6];
 	inic_u8  gtk_rx_pn[6];
 	inic_u32 wpa_retry_us;
+	inic_u8  gtk_wait;    /* waiting for group message 2 */
+	inic_u8  gtk_retries;
+	inic_u32 gtk_retry_us;
 	struct inic_ap_ps_frame ps[INIC_AP_PS_DEPTH];
 };
 
@@ -105,9 +109,14 @@ struct inic_ap {
 	inic_u8  gtk[16];
 	inic_u8  gtk_keyid;
 	inic_u8  gtk_tx_pn[6];
+	inic_u8  gtk_replay[8];
+	inic_u32 rekey_interval_us; /* group key rekey period */
+	inic_u32 rekey_last_us;
 	inic_u32 eapol_tx;
 	inic_u32 eapol_rx;
 	inic_u32 nonce_ctr;
+	inic_u32 rng[8]; /* entropy pool for ANonce and GTK */
+	inic_u32 rng_ctr;
 	inic_u8  ssid_len;
 	inic_u8  ssid[INIC_AP_MAX_SSID];
 	inic_u32 channel;
@@ -133,6 +142,12 @@ void inic_ap_init(struct inic_ap *ap, const struct inic_ap_ops *ops,
  * length. An empty passphrase keeps the AP open.
  */
 int inic_ap_set_pass(struct inic_ap *ap, const inic_u8 *pass, inic_u32 len);
+
+/*
+ * Group key rekey period in seconds; 0 selects the default (3600 s).
+ * Returns 0, or -2 when sec is too large.
+ */
+int inic_ap_set_rekey(struct inic_ap *ap, inic_u32 sec);
 
 /*
  * Start (or restart) the BSS. Returns 0 or a negative code:

@@ -141,13 +141,15 @@ static unsigned char fake_ap_ssid[40];
 static unsigned int fake_ap_eth_len;
 static unsigned int fake_ap_pass_len;
 static unsigned char fake_ap_pass[64];
+static unsigned int fake_ap_rekey;
 
 static int fake_ap_start(int radio, inic_u32 channel, inic_u32 beacon_int,
 			 inic_u32 flags, const inic_u8 *ssid,
 			 inic_u32 ssid_len, const inic_u8 *pass,
-			 inic_u32 pass_len, inic_u8 bssid[6],
-			 inic_u32 *beacon_int_out)
+			 inic_u32 pass_len, inic_u32 rekey_sec,
+			 inic_u8 bssid[6], inic_u32 *beacon_int_out)
 {
+	fake_ap_rekey = rekey_sec;
 	fake_ap_radio = radio;
 	fake_ap_ch = channel;
 	fake_ap_bi = beacon_int;
@@ -568,12 +570,14 @@ int main(void)
 	inic_put_le32(req2 + 48, INIC_AP_RADIO1);
 	inic_put_le32(req2 + 52, 9);
 	memcpy(req2 + 56, "secret123", 9);
+	inic_put_le32(req2 + 120, 30); /* optional rekey period */
 	fake_ap_pass_len = 0;
+	fake_ap_rekey = 0;
 	len = make_req(req, INIC_MSG_AP_START, INIC_F_REQ, 140, req2,
 		       sizeof(struct inic_ap_start_req));
 	if (inic_proto_handle(&proto, req, len) != 0 ||
 	    inic_get_le32(last_tx + 20) != 0 || fake_ap_radio != 1 ||
-	    fake_ap_pass_len != 9 ||
+	    fake_ap_pass_len != 9 || fake_ap_rekey != 30 ||
 	    memcmp(fake_ap_pass, "secret123", 9) != 0)
 		return 58;
 	memset(req2, 0, sizeof(struct inic_ap_start_req));

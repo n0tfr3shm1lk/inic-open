@@ -255,6 +255,13 @@ radio1, ноутбук (Intel 7265) підключився через WPA2-PSK, 
 `wpa: 1`, `eapol_tx: 2`, `eapol_rx: 2`, станція отримала `192.168.4.10/24`
 через DHCP, `ping -c 10 192.168.4.1` — 10/10 (avg ~32 мс).
 
+Груповий rekey і power save перевірено там само: `ap-start 6 openmcu pass
+<пароль> rekey 10` — кожні 10 с `eapol_tx` і `eapol_rx` зростали на 1
+(group message 1/2), ping 10/10 до і після rekey, `dropped`=0; з
+`wifi.powersave 3` (enable) ноутбук теж підключився і дав ping 10/10 до і
+після rekey. `gtk_replay` стартує вище за pairwise replay counter, інакше
+wpa_supplicant відкидає group message 1 як старий.
+
 ## Ще не зроблено (RT5392L)
 
 - Решта `rt2800_enable_radio`: MCU-команди, калібровки, `rt2800_init_bbp`

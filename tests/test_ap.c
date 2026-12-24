@@ -513,6 +513,15 @@ static void test_wpa(void)
 
 	start_ap_wpa();
 
+	/* A restart gives a fresh GTK: the RNG is not a fixed key hash. */
+	{
+		unsigned char gtk0[16];
+
+		memcpy(gtk0, ap.gtk, 16);
+		start_ap_wpa();
+		CHECK(memcmp(gtk0, ap.gtk, 16) != 0);
+	}
+
 	/* Beacon carries the Privacy bit and the RSN IE. */
 	CHECK(le16(beacon + 24 + 10) == 0x0011);
 	ie = find_ie(beacon + 36, beacon_len - 36, 48, &l);
@@ -671,6 +680,63 @@ static void test_wpa(void)
 		CHECK((le16(st + 40) | (le16(st + 42) << 16)) == 1);
 		CHECK((le16(st + 44) | (le16(st + 46) << 16)) == 2);
 		CHECK((le16(st + 48) | (le16(st + 50) << 16)) == 2);
+	}
+
+	/* Group key rekey: timer sends group message 1 and installs a new GTK. */
+	{
+		unsigned char oldgtk[16], oldkeyid = ap.gtk_keyid;
+		unsigned char gwrapped[64], gplain[64], geapol[256];
+		unsigned char gkdlen, gkid;
+
+		memcpy(oldgtk, ap.gtk, 16);
+		CHECK(inic_ap_set_rekey(&ap, 2) == 0);
+		ntx = 0;
+		inic_ap_tick(&ap, 2000001); /* rekey interval elapsed */
+		CHECK(ntx == 1);
+		CHECK(ap.gtk_keyid != oldkeyid);
+		CHECK(memcmp(ap.gtk, oldgtk, 16) != 0);
+		CHECK(ap.sta[0].gtk_wait == 1);
+		CHECK(txq[0].f[0] == 0x08 && (txq[0].f[1] & 0x02));
+		CHECK(txq[0].f[24] == 0xaa && txq[0].f[31] == 0x8e);
+		CHECK(be16(txq[0].f + 32 + 5) == 0x1382);
+		CHECK(be16(txq[0].f + 32 + 7) == 0); /* group key length field */
+		CHECK((be16(txq[0].f + 32 + 5) & 0x0200) &&
+		      (be16(txq[0].f + 32 + 5) & 0x0080));
+		gkdlen = (unsigned char)be16(txq[0].f + 32 + 97);
+		CHECK(gkdlen == 32); /* 24-byte GTK KDE + 8 wrap */
+		memcpy(gwrapped, txq[0].f + 32 + 99, gkdlen);
+		CHECK(inic_aes_unwrap(kek, gwrapped, gkdlen, gplain) == 0);
+		CHECK(gplain[0] == 0xdd && gplain[1] == 22 &&
+		      gplain[2] == 0x00 && gplain[5] == 0x01);
+		CHECK((gplain[6] & 3) == ap.gtk_keyid);
+		CHECK(memcmp(gplain + 8, ap.gtk, 16) == 0);
+		gkid = (unsigned char)(ap.gtk_keyid & 3);
+
+		/* Group message 2 confirms receipt (MIC over the replay counter). */
+		memset(geapol, 0, sizeof(geapol));
+		geapol[0] = 2; geapol[1] = 3;
+		put_be16(geapol + 2, 95);
+		geapol[4] = 2;
+		put_be16(geapol + 5, 0x0302);
+		memcpy(geapol + 9, txq[0].f + 32 + 9, 8);
+		len = 99;
+		inic_hmac_sha1(kck, 16, geapol, len, hash);
+		memcpy(geapol + 81, hash, 16);
+		ntx = 0;
+		send_eapol_data(STA_A, geapol, len);
+		CHECK(ap.sta[0].gtk_wait == 0);
+
+		/* Broadcast now uses the new key id and the new GTK. */
+		memcpy(eth, BCAST, 6);
+		CHECK(inic_ap_tx_eth(&ap, eth, 34) == 0 && ntx == 1);
+		CHECK((txq[0].f[27] >> 6) == gkid);
+		pn[5] = txq[0].f[24]; pn[4] = txq[0].f[25];
+		pn[3] = txq[0].f[28]; pn[2] = txq[0].f[29];
+		pn[1] = txq[0].f[30]; pn[0] = txq[0].f[31];
+		memcpy(cipher, txq[0].f + 32, txq[0].len - 32);
+		CHECK(inic_ccmp_decrypt(ap.gtk, pn, txq[0].f, 24, 0, cipher,
+					txq[0].len - 32, dec, &dlen) == 0);
+		CHECK(dlen == 8 + 20 && dec[8] == 0x77);
 	}
 }
 
