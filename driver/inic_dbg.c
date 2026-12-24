@@ -279,6 +279,9 @@ static void sta_netdev_setup(struct net_device *dev)
 {
 	ether_setup(dev);
 	dev->netdev_ops = &sta_netdev_ops;
+	/* STA_DATA payload is limited to INIC_MAX_PAYLOAD (4 + Ethernet). */
+	dev->mtu = 1000;
+	dev->max_mtu = 1000;
 }
 
 static int sta_netdev_init(void)
