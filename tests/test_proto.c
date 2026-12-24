@@ -139,10 +139,13 @@ static int fake_ap_radio = -99;
 static unsigned int fake_ap_ch, fake_ap_bi, fake_ap_flags, fake_ap_ssid_len;
 static unsigned char fake_ap_ssid[40];
 static unsigned int fake_ap_eth_len;
+static unsigned int fake_ap_pass_len;
+static unsigned char fake_ap_pass[64];
 
 static int fake_ap_start(int radio, inic_u32 channel, inic_u32 beacon_int,
 			 inic_u32 flags, const inic_u8 *ssid,
-			 inic_u32 ssid_len, inic_u8 bssid[6],
+			 inic_u32 ssid_len, const inic_u8 *pass,
+			 inic_u32 pass_len, inic_u8 bssid[6],
 			 inic_u32 *beacon_int_out)
 {
 	fake_ap_radio = radio;
@@ -151,6 +154,9 @@ static int fake_ap_start(int radio, inic_u32 channel, inic_u32 beacon_int,
 	fake_ap_flags = flags;
 	fake_ap_ssid_len = ssid_len;
 	memcpy(fake_ap_ssid, ssid, ssid_len);
+	fake_ap_pass_len = pass_len;
+	if (pass_len && pass)
+		memcpy(fake_ap_pass, pass, pass_len);
 	if (fake_ap_rc)
 		return fake_ap_rc;
 	memcpy(bssid, "\x00\x11\x22\x33\x44\x55", 6);
@@ -554,6 +560,28 @@ int main(void)
 	    fake_ap_radio != -1 ||
 	    fake_ap_ssid_len != 6 || memcmp(fake_ap_ssid, "mynet!", 6) != 0)
 		return 43;
+	/* Optional WPA2 passphrase extension reaches the hook. */
+	memset(req2, 0, sizeof(struct inic_ap_start_req));
+	inic_put_le32(req2 + 0, 6);
+	inic_put_le32(req2 + 12, 6);
+	memcpy(req2 + 16, "mynet!", 6);
+	inic_put_le32(req2 + 48, INIC_AP_RADIO1);
+	inic_put_le32(req2 + 52, 9);
+	memcpy(req2 + 56, "secret123", 9);
+	fake_ap_pass_len = 0;
+	len = make_req(req, INIC_MSG_AP_START, INIC_F_REQ, 140, req2,
+		       sizeof(struct inic_ap_start_req));
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    inic_get_le32(last_tx + 20) != 0 || fake_ap_radio != 1 ||
+	    fake_ap_pass_len != 9 ||
+	    memcmp(fake_ap_pass, "secret123", 9) != 0)
+		return 58;
+	memset(req2, 0, sizeof(struct inic_ap_start_req));
+	inic_put_le32(req2 + 0, 11);
+	inic_put_le32(req2 + 8, INIC_AP_F_HIDDEN);
+	inic_put_le32(req2 + 12, 6);
+	memcpy(req2 + 16, "mynet!", 6);
+	inic_put_le32(req2 + 48, INIC_AP_RADIO_AUTO);
 	/* Hook failure becomes an ERR response carrying the status. */
 	fake_ap_rc = -3;
 	len = make_req(req, INIC_MSG_AP_START, INIC_F_REQ, 126, req2,

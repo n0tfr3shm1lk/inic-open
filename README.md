@@ -31,12 +31,14 @@ EasyBox 904 xDSL) і нового драйвера для неї.
 - мінімальна 802.11 точка доступу (`firmware/src/ap.c`): beacon, probe,
   open-автентифікація, асоціація, міст 802.11 <-> Ethernet, power-save
   буферизація (TIM, відповідь на PS-Poll), DTIM-буферизація group-трафіку,
-  таймаути неактивних станцій, повідомлення
-  `AP_START`/`AP_STOP`/`AP_STATUS`/`AP_DATA` і команди `inicctl ap-*`.
-  Дивіться `docs/protocol.md`, розділ «Точка доступу». Шифрування (WPA2)
-  і HT поки що немає. На EasyBox перевірено AP на 5 ГГц: відкрита
-  асоціація, дані в обидва боки, клієнт із увімкненим 802.11 power save
-  та доставка broadcast через DTIM.
+  таймаути неактивних станцій, WPA2-PSK/CCMP (4-way handshake, GTK,
+  софтове шифрування в `crypto.c`), повідомлення
+  `AP_START`/`AP_STOP`/`AP_STATUS`/`AP_DATA`, команди `inicctl ap-*` і
+  DHCP/ARP/ICMP для шлюзу 192.168.4.1.
+  Дивіться `docs/protocol.md`, розділ «Точка доступу». HT поки що немає.
+  На EasyBox перевірено AP на 5 ГГц (відкрита мережа, power save, DTIM)
+  і на 2.4 ГГц на OpenWrt 25.12 з нашим драйвером: WPA2-PSK/CCMP з
+  ноутбуком (Intel 7265) — handshake, DHCP 192.168.4.10, ping 10/10.
 - мінімальний 802.11 клієнт (STA) (`firmware/src/sta.c`): Open System
   auth, асоціація, дані ToDS/FromDS, відкрита мережа або WPA2-PSK (CCMP) з
   софтовим handshake і шифруванням (`firmware/src/crypto.c`); повідомлення
@@ -49,7 +51,6 @@ EasyBox 904 xDSL) і нового драйвера для неї.
   `inicsta0`).
   Якщо 2 с немає beacon, STA скидає з'єднання, зберігає BSSID і шукає цю
   точку доступу на каналах діапазону; знайшовши, підключається сама.
-  Шифрування для AP поки що немає.
 
 ## Структура
 
@@ -153,6 +154,6 @@ $CC -static -O2 -o inic_boot tools/inic_boot.c
 
 ## Далі
 
-1. WPA2-PSK для AP, HT; сканування інших каналів; драйвер Wi‑Fi на боці хоста.
+1. HT/VHT; сканування інших каналів; драйвер Wi‑Fi на боці хоста.
 2. Перевірка AP (power save, DTIM, таймаути) на 2.4 ГГц (RT5392L) на залізі.
 3. Інтеграція в стандартний OpenWrt (`/etc/config/wireless`, netifd, LuCI).

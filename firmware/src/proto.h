@@ -17,6 +17,7 @@ struct inic_proto {
 	/* Access point hooks (all optional). `radio` is -1 for auto, 0 or 1. */
 	int (*ap_start)(int radio, inic_u32 channel, inic_u32 beacon_int,
 			inic_u32 flags, const inic_u8 *ssid, inic_u32 ssid_len,
+			const inic_u8 *pass, inic_u32 pass_len,
 			inic_u8 bssid[6], inic_u32 *beacon_int_out);
 	int (*ap_stop)(int radio);
 	inic_u32 (*ap_status)(int radio, inic_u8 *out, inic_u32 max);

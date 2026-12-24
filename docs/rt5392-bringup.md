@@ -249,6 +249,12 @@ radio1 проти AP ноутбука `wpa24` (канал 6, WPA2-PSK/CCMP): `st
 повернув 10/10 пакетів. Тобто відкрита MCU-прошивка замінює `rt2860.bin`
 і на TX/RX.
 
+WPA2-PSK/CCMP на AP перевірено на EasyBox з OpenWrt 25.12.6 (ядро
+6.12.112, `inic_dbg` під 6.12): `ap-start 6 openmcu pass <пароль>` на
+radio1, ноутбук (Intel 7265) підключився через WPA2-PSK, AP показав
+`wpa: 1`, `eapol_tx: 2`, `eapol_rx: 2`, станція отримала `192.168.4.10/24`
+через DHCP, `ping -c 10 192.168.4.1` — 10/10 (avg ~32 мс).
+
 ## Ще не зроблено (RT5392L)
 
 - Решта `rt2800_enable_radio`: MCU-команди, калібровки, `rt2800_init_bbp`

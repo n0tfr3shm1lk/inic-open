@@ -13,8 +13,9 @@
  * responses, hardware beacons, data bridging between 802.11 and Ethernet,
  * power-save buffering (TIM + PS-Poll), DTIM buffering of group traffic,
  * station inactivity timeouts and a minimal DHCPv4 server for stations
- * (192.168.4.1/24, leases 192.168.4.10..17).
- * Not supported: encryption (WPA/WEP), HT/VHT.
+ * (192.168.4.1/24, leases 192.168.4.10..17) and WPA2-PSK with CCMP
+ * (4-way handshake, group key, software AES/CCMP in crypto.c).
+ * Not supported: WEP/TKIP/WPA, WPA3, HT/VHT.
  */
 
 #define INIC_AP_TX_RATE_CCK_1M   0u /* inic_wifi_tx rate codes */
@@ -29,6 +30,8 @@
 #define INIC_AP_PS_DEPTH  4u    /* buffered frames per sleeping station */
 #define INIC_AP_GROUP_DEPTH 4u  /* buffered group frames (until DTIM) */
 #define INIC_AP_STA_TIMEOUT_US 300000000u /* station inactivity timeout */
+#define INIC_AP_WPA_RETRY_US 1000000u /* resend handshake message after */
+#define INIC_AP_WPA_RETRIES  5u
 
 /* 802.11 status / reason codes used here. */
 #define IEEE80211_STATUS_SUCCESS        0u
@@ -56,6 +59,19 @@ struct inic_ap_sta {
 	inic_u32 last_us; /* ap->now_us at the last frame from the STA */
 	inic_u32 rx_frames;
 	inic_u32 tx_frames;
+	/* WPA2-PSK state (used only when ap->wpa is set). */
+	inic_u8  wpa_state; /* INIC_AP_WPA_* */
+	inic_u8  wpa_retries;
+	inic_u8  anonce[32];
+	inic_u8  snonce[32];
+	inic_u8  kck[16];
+	inic_u8  kek[16];
+	inic_u8  tk[16];
+	inic_u8  replay[8];
+	inic_u8  tx_pn[6];
+	inic_u8  rx_pn[6];
+	inic_u8  gtk_rx_pn[6];
+	inic_u32 wpa_retry_us;
 	struct inic_ap_ps_frame ps[INIC_AP_PS_DEPTH];
 };
 
@@ -82,6 +98,16 @@ struct inic_ap {
 	inic_u8  running;
 	inic_u8  band5;
 	inic_u8  hidden;
+	inic_u8  wpa;      /* 1 if a passphrase was configured */
+	inic_u8  pass_len;
+	inic_u8  pass[64];
+	inic_u8  pmk[32];
+	inic_u8  gtk[16];
+	inic_u8  gtk_keyid;
+	inic_u8  gtk_tx_pn[6];
+	inic_u32 eapol_tx;
+	inic_u32 eapol_rx;
+	inic_u32 nonce_ctr;
 	inic_u8  ssid_len;
 	inic_u8  ssid[INIC_AP_MAX_SSID];
 	inic_u32 channel;
@@ -100,6 +126,13 @@ struct inic_ap {
 
 void inic_ap_init(struct inic_ap *ap, const struct inic_ap_ops *ops,
 		  const inic_u8 mac[6]);
+
+/*
+ * Enable WPA2-PSK (CCMP) with a passphrase of 8..63 bytes. Must be called
+ * after inic_ap_init and before inic_ap_start. Returns 0, or -2 for a bad
+ * length. An empty passphrase keeps the AP open.
+ */
+int inic_ap_set_pass(struct inic_ap *ap, const inic_u8 *pass, inic_u32 len);
 
 /*
  * Start (or restart) the BSS. Returns 0 or a negative code:

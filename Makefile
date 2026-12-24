@@ -26,8 +26,8 @@ $(BUILD)/test_image: tests/test_image.c firmware/src/image.c firmware/src/lzss.c
 $(BUILD)/test_proto: tests/test_proto.c firmware/src/proto.c firmware/src/image.c firmware/src/lzss.c firmware/src/util.c include/inic_proto.h include/inic_image.h firmware/src/proto.h | $(BUILD)
 	$(CC) $(CFLAGS) $< firmware/src/proto.c firmware/src/image.c firmware/src/lzss.c firmware/src/util.c -o $@
 
-$(BUILD)/test_ap: tests/test_ap.c firmware/src/ap.c firmware/src/util.c firmware/src/ap.h include/inic_proto.h | $(BUILD)
-	$(CC) $(CFLAGS) $< firmware/src/ap.c firmware/src/util.c -o $@
+$(BUILD)/test_ap: tests/test_ap.c firmware/src/ap.c firmware/src/crypto.c firmware/src/util.c firmware/src/ap.h include/inic_proto.h | $(BUILD)
+	$(CC) $(CFLAGS) $< firmware/src/ap.c firmware/src/crypto.c firmware/src/util.c -o $@
 
 $(BUILD)/test_sta: tests/test_sta.c firmware/src/sta.c firmware/src/crypto.c firmware/src/util.c firmware/src/sta.h include/inic_proto.h | $(BUILD)
 	$(CC) $(CFLAGS) $< firmware/src/sta.c firmware/src/crypto.c firmware/src/util.c -o $@

@@ -221,7 +221,8 @@ struct inic_wifi_channel_rsp {
 } __packed;
 
 /*
- * Access point (open system, legacy 802.11b/g or 802.11a rates).
+ * Access point (legacy 802.11b/g or 802.11a rates), open or WPA2-PSK
+ * with CCMP when AP_START carries a passphrase.
  *
  * Two radios can run an AP at the same time: radio 0 is the RT3883 5 GHz
  * radio, radio 1 is the RT5392L 2.4 GHz radio. Each AP_* request names the
@@ -243,6 +244,7 @@ struct inic_wifi_channel_rsp {
  */
 #define INIC_AP_MAX_SSID    32u
 #define INIC_AP_MAX_STA     16u
+#define INIC_AP_PASS_MAX    63u /* WPA2 passphrase: 8..63 bytes */
 #define INIC_AP_F_HIDDEN    0x00000001u /* empty SSID in beacons */
 #define INIC_AP_DATA_MAX    INIC_MAX_PAYLOAD
 #define INIC_AP_RADIO0      0u
@@ -256,6 +258,9 @@ struct inic_ap_start_req {
 	inic_u32 ssid_len;
 	inic_u8  ssid[INIC_AP_MAX_SSID];
 	inic_u32 radio;      /* INIC_AP_RADIO_AUTO selects by channel */
+	/* Optional WPA2-PSK extension; requests without it are open. */
+	inic_u32 pass_len;   /* 0 = open network, else 8..63 */
+	inic_u8  pass[64];
 } __packed;
 
 struct inic_ap_start_rsp {
@@ -267,6 +272,12 @@ struct inic_ap_start_rsp {
 
 #define INIC_AP_STA_AUTH   1u
 #define INIC_AP_STA_ASSOC  2u
+
+/* wpa_state in inic_ap_status_hdr (per AP) and per station inside ap.c. */
+#define INIC_AP_WPA_OFF      0u
+#define INIC_AP_WPA_WAIT_M2  1u /* message 1 sent, waiting for 2 */
+#define INIC_AP_WPA_WAIT_M4  2u /* message 3 sent, waiting for 4 */
+#define INIC_AP_WPA_READY    3u /* PTK/GTK installed, data encrypted */
 
 struct inic_ap_sta_info {
 	inic_u8  mac[6];
@@ -361,6 +372,9 @@ struct inic_ap_status_hdr {
 	inic_u32 rx_data;
 	inic_u32 tx_data;
 	inic_u32 dropped;
+	inic_u32 wpa;       /* 1 when a passphrase was given */
+	inic_u32 eapol_tx;
+	inic_u32 eapol_rx;
 } __packed;
 
 static inline inic_u16 inic_get_le16(const inic_u8 *p)

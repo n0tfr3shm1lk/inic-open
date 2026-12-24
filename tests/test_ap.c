@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "ap.h"
+#include "crypto.h"
 
 #define CHECK(cond) do { \
 	if (!(cond)) { \
@@ -175,6 +176,17 @@ static void send_assoc(const unsigned char *sa)
 static unsigned int le16(const unsigned char *p)
 {
 	return (unsigned int)p[0] | ((unsigned int)p[1] << 8);
+}
+
+static unsigned int be16(const unsigned char *p)
+{
+	return ((unsigned int)p[0] << 8) | p[1];
+}
+
+static void put_be16(unsigned char *p, unsigned int v)
+{
+	p[0] = (unsigned char)(v >> 8);
+	p[1] = (unsigned char)v;
 }
 
 static void join(const unsigned char *sa)
@@ -402,6 +414,266 @@ static const unsigned char *find_ie(const unsigned char *p, unsigned int len,
 	return NULL;
 }
 
+/* ---- WPA2-PSK helpers -------------------------------------------------- */
+
+static const unsigned char RSN_IE[] = {
+	48, 20, 0x01, 0x00,
+	0x00, 0x0f, 0xac, 0x04,
+	0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+	0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
+	0x00, 0x00
+};
+
+static void send_assoc_wpa(const unsigned char *sa, int with_rsn)
+{
+	unsigned char f[160];
+	unsigned int n = mk_mgmt(f, 0, AP_MAC, sa, AP_MAC);
+
+	f[n++] = 0x11; /* capability: ESS | Privacy */
+	f[n++] = 0x00;
+	f[n++] = 10; /* listen interval */
+	f[n++] = 0;
+	n += put_ie(f + n, 0, "wpattest", 8);
+	n += put_ie(f + n, 1, RATES_OK, sizeof(RATES_OK));
+	if (with_rsn) {
+		memcpy(f + n, RSN_IE, sizeof(RSN_IE));
+		n += sizeof(RSN_IE);
+	}
+	inic_ap_rx(&ap, f, n);
+}
+
+static void start_ap_wpa(void)
+{
+	unsigned int bi = 0;
+
+	reset_fake();
+	inic_ap_init(&ap, &ops, AP_MAC);
+	CHECK(inic_ap_set_pass(&ap, (const inic_u8 *)"testpass1", 9) == 0);
+	CHECK(inic_ap_start(&ap, 6, 0, 0, (const inic_u8 *)"wpattest", 8,
+			    &bi) == 0);
+}
+
+/* Send an 802.11 data frame from a station, optionally CCMP protected. */
+static void send_prot_data(const unsigned char *sa, const unsigned char *da,
+			   const void *pl, unsigned int pllen,
+			   unsigned int ethertype, const unsigned char *key,
+			   const unsigned char *pn, unsigned char keyid)
+{
+	unsigned char f[600], llc[512], cipher[600];
+	unsigned int n = 0;
+
+	llc[n++] = 0xaa; llc[n++] = 0xaa; llc[n++] = 0x03;
+	llc[n++] = 0; llc[n++] = 0; llc[n++] = 0;
+	llc[n++] = (unsigned char)(ethertype >> 8);
+	llc[n++] = (unsigned char)ethertype;
+	memcpy(llc + n, pl, pllen);
+	n += pllen;
+	memset(f, 0, 40);
+	f[0] = 0x08;
+	f[1] = 0x41; /* ToDS | Protected */
+	memcpy(f + 4, AP_MAC, 6);
+	memcpy(f + 10, sa, 6);
+	memcpy(f + 16, da, 6);
+	CHECK(inic_ccmp_encrypt(key, pn, f, 24, 0, llc, n, cipher) == 0);
+	f[24] = pn[5]; f[25] = pn[4]; f[26] = 0;
+	f[27] = (unsigned char)(0x20 | ((keyid & 3) << 6));
+	f[28] = pn[3]; f[29] = pn[2]; f[30] = pn[1]; f[31] = pn[0];
+	memcpy(f + 32, cipher, n + 8);
+	inic_ap_rx(&ap, f, 32 + n + 8);
+}
+
+static void send_eapol_data(const unsigned char *sa, const unsigned char *eapol,
+			    unsigned int elen)
+{
+	unsigned char f[512], llc[512];
+	unsigned int n = 0;
+
+	llc[n++] = 0xaa; llc[n++] = 0xaa; llc[n++] = 0x03;
+	llc[n++] = 0; llc[n++] = 0; llc[n++] = 0;
+	llc[n++] = 0x88; llc[n++] = 0x8e;
+	memcpy(llc + n, eapol, elen);
+	n += elen;
+	memset(f, 0, 24);
+	f[0] = 0x08;
+	f[1] = 0x01; /* ToDS */
+	memcpy(f + 4, AP_MAC, 6);
+	memcpy(f + 10, sa, 6);
+	memcpy(f + 16, AP_MAC, 6);
+	memcpy(f + 24, llc, n);
+	inic_ap_rx(&ap, f, 24 + n);
+}
+
+static void test_wpa(void)
+{
+	unsigned char l = 0, eth[64], pn[6], snonce[32], eapol[256], hash[20];
+	unsigned char pmk[32], ptk[48], kck[16], kek[16], tk[16], data[76];
+	unsigned char dec[128], cipher[256], kd[64], kdplain[64];
+	const unsigned char *ie, *a, *b, *n1, *n2, *t;
+	unsigned int i, len, dlen, kdlen;
+
+	start_ap_wpa();
+
+	/* Beacon carries the Privacy bit and the RSN IE. */
+	CHECK(le16(beacon + 24 + 10) == 0x0011);
+	ie = find_ie(beacon + 36, beacon_len - 36, 48, &l);
+	CHECK(ie && l == 20 && ie[0] == 1 && ie[1] == 0);
+	CHECK(ie[5] == 0x04 && ie[11] == 0x04 && ie[17] == 0x02);
+
+	/* Association without RSN IE is refused, with it the handshake starts. */
+	send_auth(STA_A, 0, 1);
+	ntx = 0;
+	send_assoc_wpa(STA_A, 0);
+	CHECK(ntx == 1 && txq[0].f[0] == 0x10 && le16(txq[0].f + 26) == 40);
+	CHECK(ap.sta[0].state == INIC_AP_STA_AUTH);
+
+	ntx = 0;
+	send_assoc_wpa(STA_A, 1);
+	CHECK(ntx == 2);
+	CHECK(txq[0].f[0] == 0x10 && le16(txq[0].f + 24) == 0x0011 &&
+	      le16(txq[0].f + 26) == 0);
+	/* Message 1: FromDS, unprotected EAPOL-Key, key info 0x008a, no MIC. */
+	CHECK(txq[1].f[0] == 0x08 && (txq[1].f[1] & 0x02) &&
+	      !(txq[1].f[1] & 0x40));
+	CHECK(txq[1].f[24] == 0xaa && txq[1].f[31] == 0x8e);
+	CHECK(txq[1].f[32] == 2 && txq[1].f[33] == 3);
+	CHECK(be16(txq[1].f + 37) == 0x008a);
+	CHECK(txq[1].f[32 + 17] == ap.sta[0].anonce[0]);
+	CHECK(ap.sta[0].wpa_state == INIC_AP_WPA_WAIT_M2);
+
+	/* Compute the station side PTK and build message 2. */
+	inic_pbkdf2_sha1((const unsigned char *)"testpass1", 9,
+			 (const unsigned char *)"wpattest", 8, 4096, pmk);
+	for (i = 0; i < 32; i++)
+		snonce[i] = (unsigned char)(0x40 + i);
+	a = AP_MAC; b = STA_A; n1 = ap.sta[0].anonce; n2 = snonce;
+	if (memcmp(a, b, 6) > 0) { t = a; a = b; b = t; }
+	if (memcmp(n1, n2, 32) > 0) { t = n1; n1 = n2; n2 = t; }
+	memcpy(data, a, 6);
+	memcpy(data + 6, b, 6);
+	memcpy(data + 12, n1, 32);
+	memcpy(data + 44, n2, 32);
+	inic_sha1_prf(pmk, 32, "Pairwise key expansion", data, 76, ptk, 48);
+	memcpy(kck, ptk, 16);
+	memcpy(kek, ptk + 16, 16);
+	memcpy(tk, ptk + 32, 16);
+
+	memset(eapol, 0, sizeof(eapol));
+	eapol[0] = 2; eapol[1] = 3;
+	put_be16(eapol + 2, 95 + sizeof(RSN_IE));
+	eapol[4] = 2;
+	put_be16(eapol + 5, 0x010a);
+	memcpy(eapol + 9, txq[1].f + 32 + 9, 8);
+	memcpy(eapol + 17, snonce, 32);
+	put_be16(eapol + 97, sizeof(RSN_IE));
+	memcpy(eapol + 99, RSN_IE, sizeof(RSN_IE));
+	len = 99 + sizeof(RSN_IE);
+	inic_hmac_sha1(kck, 16, eapol, len, hash);
+	memcpy(eapol + 81, hash, 16);
+
+	ntx = 0;
+	send_eapol_data(STA_A, eapol, len);
+	/* Message 3: protected key data with the wrapped GTK KDE. */
+	CHECK(ntx == 1);
+	CHECK(txq[0].f[0] == 0x08 && (txq[0].f[1] & 0x02));
+	CHECK(be16(txq[0].f + 32 + 5) == 0x13ca);
+	CHECK(ap.sta[0].wpa_state == INIC_AP_WPA_WAIT_M4);
+	kdlen = be16(txq[0].f + 32 + 97);
+	CHECK(kdlen == 56); /* 22 RSN + 24 GTK KDE -> 48 padded, +8 */
+	memcpy(kd, txq[0].f + 32 + 99, kdlen);
+	CHECK(inic_aes_unwrap(kek, kd, kdlen, kdplain) == 0);
+	CHECK(kdplain[0] == 48 && kdplain[1] == 20);
+	CHECK(kdplain[22] == 0xdd && kdplain[23] == 22 && kdplain[24] == 0x00 &&
+	      kdplain[25] == 0x0f && kdplain[26] == 0xac && kdplain[27] == 0x01);
+	CHECK((kdplain[28] & 3) == 1);
+	CHECK(memcmp(kdplain + 30, ap.gtk, 16) == 0);
+	CHECK(kdplain[46] == 0xdd && kdplain[47] == 0); /* KDE padding */
+
+	/* Message 4 completes the handshake. */
+	memset(eapol, 0, sizeof(eapol));
+	eapol[0] = 2; eapol[1] = 3;
+	put_be16(eapol + 2, 95);
+	eapol[4] = 2;
+	put_be16(eapol + 5, 0x030a);
+	memcpy(eapol + 9, txq[0].f + 32 + 9, 8);
+	len = 99;
+	inic_hmac_sha1(kck, 16, eapol, len, hash);
+	memcpy(eapol + 81, hash, 16);
+	ntx = 0;
+	send_eapol_data(STA_A, eapol, len);
+	CHECK(ap.sta[0].wpa_state == INIC_AP_WPA_READY);
+	CHECK(ap.eapol_rx == 2);
+
+	/* Unicast from the AP is CCMP protected with the pairwise key. */
+	memset(eth, 0, sizeof(eth));
+	memcpy(eth, STA_A, 6);
+	memcpy(eth + 6, STA_B, 6);
+	eth[12] = 0x08; eth[13] = 0x00;
+	memset(eth + 14, 0x77, 20);
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == 0 && ntx == 1);
+	CHECK(txq[0].f[0] == 0x08 && (txq[0].f[1] & 0x02) && (txq[0].f[1] & 0x40));
+	CHECK(txq[0].len == 24 + 8 + 8 + 20 + 8);
+	CHECK(txq[0].f[27] == 0x20); /* key id 0 */
+	pn[5] = txq[0].f[24]; pn[4] = txq[0].f[25];
+	pn[3] = txq[0].f[28]; pn[2] = txq[0].f[29];
+	pn[1] = txq[0].f[30]; pn[0] = txq[0].f[31];
+	memcpy(cipher, txq[0].f + 32, txq[0].len - 32);
+	CHECK(inic_ccmp_decrypt(tk, pn, txq[0].f, 24, 0, cipher,
+				txq[0].len - 32, dec, &dlen) == 0);
+	CHECK(dlen == 8 + 20);
+	CHECK(dec[0] == 0xaa && dec[6] == 0x08 && dec[7] == 0x00);
+	CHECK(dec[8] == 0x77 && dec[27] == 0x77);
+
+	/* Broadcast from the AP uses the group key and its key id. */
+	ntx = 0;
+	memcpy(eth, BCAST, 6);
+	CHECK(inic_ap_tx_eth(&ap, eth, 34) == 0 && ntx == 1);
+	CHECK(txq[0].f[1] & 0x40);
+	CHECK((txq[0].f[27] >> 6) == 1);
+	pn[5] = txq[0].f[24]; pn[4] = txq[0].f[25];
+	pn[3] = txq[0].f[28]; pn[2] = txq[0].f[29];
+	pn[1] = txq[0].f[30]; pn[0] = txq[0].f[31];
+	memcpy(cipher, txq[0].f + 32, txq[0].len - 32);
+	CHECK(inic_ccmp_decrypt(ap.gtk, pn, txq[0].f, 24, 0, cipher,
+				txq[0].len - 32, dec, &dlen) == 0);
+	CHECK(dlen == 8 + 20 && dec[8] == 0x77);
+
+	/* Protected data from the station is decrypted and delivered. */
+	host_count = 0;
+	memset(pn, 0, 6);
+	pn[0] = 1;
+	send_prot_data(STA_A, STA_B, "\x01\x02\x03\x04\x05", 5, 0x0800,
+		       tk, pn, 0);
+	CHECK(host_count == 1 && host_len == 19);
+	CHECK(memcmp(host_eth, STA_B, 6) == 0 && memcmp(host_eth + 6, STA_A, 6) == 0);
+	CHECK(host_eth[12] == 0x08 && host_eth[13] == 0x00);
+	CHECK(host_eth[14] == 1 && host_eth[18] == 5);
+
+	/* The same PN again is a replay and must be dropped. */
+	host_count = 0;
+	send_prot_data(STA_A, STA_B, "\x01\x02\x03\x04\x05", 5, 0x0800,
+		       tk, pn, 0);
+	CHECK(host_count == 0);
+	pn[0] = 2;
+	send_prot_data(STA_A, STA_B, "\x01\x02\x03\x04\x05", 5, 0x0800,
+		       tk, pn, 0);
+	CHECK(host_count == 1);
+
+	/* Unprotected data is dropped on a WPA AP. */
+	host_count = 0;
+	send_data(STA_A, STA_B, 0, 0x01, "\x01", 1, 0x0800);
+	CHECK(host_count == 0 && ap.dropped >= 1);
+
+	/* Status reports the WPA flag and EAPOL counters. */
+	{
+		unsigned char st[128];
+
+		CHECK(inic_ap_status(&ap, st, sizeof(st)) == 52 + 20);
+		CHECK((le16(st + 40) | (le16(st + 42) << 16)) == 1);
+		CHECK((le16(st + 44) | (le16(st + 46) << 16)) == 2);
+		CHECK((le16(st + 48) | (le16(st + 50) << 16)) == 2);
+	}
+}
+
 /* ---- tests ------------------------------------------------------------- */
 
 static void test_beacon_24(void)
@@ -529,7 +801,7 @@ static void test_auth_assoc(void)
 	ntx = 0;
 	send_auth(STA_B, 0, 3); /* wrong sequence */
 	CHECK(ntx == 1 && le16(txq[0].f + 28) == 14);
-	CHECK(inic_ap_status(&ap, (inic_u8[512]){ 0 }, 512) == 40 + 20); /* only A */
+	CHECK(inic_ap_status(&ap, (inic_u8[512]){ 0 }, 512) == 52 + 20); /* only A */
 
 	ntx = 0;
 	send_assoc(STA_B); /* never authenticated */
@@ -707,7 +979,7 @@ static void test_disconnect_and_table(void)
 		mac[5] = (unsigned char)(i + 1);
 		join(mac);
 	}
-	CHECK(inic_ap_status(&ap, st, sizeof(st)) == 40 + 16 * 20);
+	CHECK(inic_ap_status(&ap, st, sizeof(st)) == 52 + 16 * 20);
 	mac[5] = 0xee;
 	send_auth(mac, 0, 1);
 	CHECK(ntx == 1 && le16(txq[0].f + 28) == 17);
@@ -723,7 +995,7 @@ static void test_disconnect_and_table(void)
 	send_auth(mac, 0, 1);
 	CHECK(ntx == 1 && le16(txq[0].f + 28) == 0);
 	mac[5] = 1; /* the oldest one was evicted */
-	CHECK(inic_ap_status(&ap, st, sizeof(st)) == 40 + 16 * 20);
+	CHECK(inic_ap_status(&ap, st, sizeof(st)) == 52 + 16 * 20);
 	for (i = 0; i < INIC_AP_MAX_STA; i++)
 		CHECK(memcmp(ap.sta[i].mac, mac, 6) != 0 || !ap.sta[i].state);
 }
@@ -949,17 +1221,18 @@ static void test_status_layout(void)
 	join(STA_B);
 	send_data(STA_A, BCAST, 0, 0x01, pl, 4, 0x0800);
 	n = inic_ap_status(&ap, st, sizeof(st));
-	CHECK(n == 40 + 2 * 20);
+	CHECK(n == 52 + 2 * 20);
 	CHECK(rd32(st + 0) == 1 && rd32(st + 4) == 11);
 	CHECK(memcmp(st + 8, AP_MAC, 6) == 0 && st[14] == 0 && st[15] == 0);
 	CHECK(rd32(st + 16) == 100 && rd32(st + 20) == 2);
 	CHECK(rd32(st + 24) == 4 && rd32(st + 28) == 1 && rd32(st + 32) == 1);
 	CHECK(rd32(st + 36) == 0);
-	s0 = st + 40;
+	CHECK(rd32(st + 40) == 0 && rd32(st + 44) == 0 && rd32(st + 48) == 0);
+	s0 = st + 52;
 	CHECK(memcmp(s0, STA_A, 6) == 0 && le16(s0 + 6) == 1);
 	CHECK(rd32(s0 + 8) == INIC_AP_STA_ASSOC && rd32(s0 + 12) == 1);
 	CHECK(le16(s0 + 20 + 6) == 2);
-	CHECK(inic_ap_status(&ap, st, 59) == 0); /* too small for 2 stations */
+	CHECK(inic_ap_status(&ap, st, 91) == 0); /* too small for 2 stations */
 }
 
 static void test_stop(void)
@@ -972,7 +1245,7 @@ static void test_stop(void)
 	ntx = 0;
 	send_auth(STA_B, 0, 1); /* ignored while stopped */
 	CHECK(ntx == 0);
-	CHECK(inic_ap_status(&ap, (inic_u8[128]){ 0 }, 128) == 40);
+	CHECK(inic_ap_status(&ap, (inic_u8[128]){ 0 }, 128) == 52);
 }
 
 /* Random and truncated frames must never crash or overrun a buffer. */
@@ -1019,6 +1292,7 @@ int main(void)
 	test_status_layout();
 	test_dhcp_server();
 	test_gateway_arp_icmp();
+	test_wpa();
 	test_power_save();
 	test_dtim_group();
 	test_timeout();

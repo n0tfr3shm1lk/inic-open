@@ -220,6 +220,9 @@ static int read_frame(int fd, int timeout_ms)
 		printf("  rx_mgmt: %u  rx_data: %u  tx_data: %u  dropped: %u\n",
 		       inic_get_le32(pay + 24), inic_get_le32(pay + 28),
 		       inic_get_le32(pay + 32), inic_get_le32(pay + 36));
+		printf("  wpa: %u  eapol_tx: %u  eapol_rx: %u\n",
+		       inic_get_le32(pay + 40), inic_get_le32(pay + 44),
+		       inic_get_le32(pay + 48));
 		printf("  stations: %u\n", nsta);
 		for (unsigned int i = 0; i < nsta &&
 		     (i + 1) * sizeof(struct inic_ap_sta_info) <=
@@ -312,7 +315,7 @@ int main(int argc, char **argv)
 
 	if (argc < 2) {
 		fprintf(stderr,
-			"usage: %s ping [text] | hello | wifi [radio] | wifi-init [radio] | channel <n> [radio] | eeprom2 <file> | tx <hex> [rate] [flags] | rx [tries] | ap-start <ch> <ssid> [hidden] [tu] [radio0|radio1] | ap-stop [radio0|radio1] | ap-status [radio0|radio1] | ap-data [radio0|radio1] <hex_eth> | sta-start <ch> <ssid> [radio0|radio1] [passphrase] | sta-stop [radio0|radio1] | sta-status [radio0|radio1] | sta-data [radio0|radio1] <hex_eth> | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
+			"usage: %s ping [text] | hello | wifi [radio] | wifi-init [radio] | channel <n> [radio] | eeprom2 <file> | tx <hex> [rate] [flags] | rx [tries] | ap-start <ch> <ssid> [hidden] [tu] [radio0|radio1] [pass <passphrase>] | ap-stop [radio0|radio1] | ap-status [radio0|radio1] | ap-data [radio0|radio1] <hex_eth> | sta-start <ch> <ssid> [radio0|radio1] [passphrase] | sta-stop [radio0|radio1] | sta-status [radio0|radio1] | sta-data [radio0|radio1] <hex_eth> | rd <addr> [len] | wr <addr> <hex> | listen [count]\n",
 			argv[0]);
 		return 2;
 	}
@@ -570,12 +573,13 @@ int main(int argc, char **argv)
 	if (strcmp(cmd, "ap-start") == 0) {
 		unsigned long ch, bi = 0, flags = 0;
 		unsigned int radio = INIC_AP_RADIO_AUTO;
-		size_t slen;
+		size_t slen, pass_len = 0;
+		const char *pass = NULL;
 		int rc;
 
 		if (argc < 4) {
 			fprintf(stderr,
-				"usage: %s ap-start <channel> <ssid> [hidden] [beacon_tu] [radio0|radio1]\n",
+				"usage: %s ap-start <channel> <ssid> [hidden] [beacon_tu] [radio0|radio1] [pass <passphrase>]\n",
 				argv[0]);
 			close(fd);
 			return 2;
@@ -595,6 +599,22 @@ int main(int argc, char **argv)
 				flags |= INIC_AP_F_HIDDEN;
 				continue;
 			}
+			if (strcmp(argv[i], "pass") == 0) {
+				if (i + 1 >= argc) {
+					fprintf(stderr, "pass needs a passphrase\n");
+					close(fd);
+					return 2;
+				}
+				pass = argv[++i];
+				pass_len = strlen(pass);
+				if (pass_len < 8 || pass_len > INIC_AP_PASS_MAX) {
+					fprintf(stderr, "passphrase must be 8..%u bytes\n",
+						INIC_AP_PASS_MAX);
+					close(fd);
+					return 2;
+				}
+				continue;
+			}
 			r = ap_radio_arg(argv[i], &given);
 			if (given)
 				radio = r;
@@ -609,6 +629,9 @@ int main(int argc, char **argv)
 		inic_put_le32(buf + 13, (unsigned int)slen);
 		memcpy(buf + 17, argv[3], slen);
 		inic_put_le32(buf + 49, radio);
+		inic_put_le32(buf + 53, (unsigned int)pass_len);
+		if (pass_len)
+			memcpy(buf + 57, pass, pass_len);
 		if (write(fd, buf, 1 + sizeof(struct inic_ap_start_req)) !=
 		    (ssize_t)(1 + sizeof(struct inic_ap_start_req))) {
 			perror("write");

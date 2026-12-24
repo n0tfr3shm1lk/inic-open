@@ -7,6 +7,7 @@
  * hardware registers.
  */
 #include "ap.h"
+#include "crypto.h"
 #include "util.h"
 
 /* Frame control: byte 0 = version(2) | type(2) | subtype(4). */
@@ -37,6 +38,9 @@
 #define EID_EXT_RATES 50
 
 #define CAP_ESS 0x0001u
+#define CAP_PRIVACY 0x0010u
+#define EID_RSN 48u
+#define STATUS_INVALID_RSN 40u
 
 #define REASON_INACTIVITY 4u
 #define REASON_LEAVING 3u
@@ -44,8 +48,13 @@
 #define STA_F_OFDM 0x01u /* station supports 12 Mbit/s OFDM */
 #define STA_F_PS   0x02u /* station is in 802.11 power save */
 
+#define FC_FLAG_FROMDS   0x02u /* from DS bit in FC byte 1 */
 #define FC_FLAG_PM       0x10u /* power management bit in FC byte 1 */
 #define FC_FLAG_MOREDATA 0x20u /* more data bit in FC byte 1 */
+#define FC_FLAG_PROT     0x40u /* protected frame bit in FC byte 1 */
+
+#define EAPOL_KEY_MAX 600u
+#define WPA_KD_MAX    64u  /* plaintext key data for message 3 */
 
 /* Rates in units of 500 kbit/s; bit 7 marks a basic rate. */
 static const inic_u8 rates_bg[] = { 0x82, 0x84, 0x8b, 0x96,
@@ -55,6 +64,17 @@ static const inic_u8 rates_a[] = { 0x8c, 0x12, 0x98, 0x24,
 				   0xb0, 0x48, 0x60, 0x6c };
 
 static const inic_u8 bcast_addr[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+
+/* RSN IE body: version 1, group CCMP, pairwise CCMP, AKM PSK, no caps. */
+static const inic_u8 rsn_ie_ccmp_psk[] = {
+	0x01, 0x00,
+	0x00, 0x0f, 0xac, 0x04,             /* group CCMP */
+	0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, /* pairwise CCMP */
+	0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, /* AKM PSK */
+	0x00, 0x00
+};
+
+static void sta_wpa_start(struct inic_ap *ap, struct inic_ap_sta *s);
 
 /* Minimal DHCPv4 server: fixed /24 for stations attached to this BSS. */
 #define INIC_AP_DHCP_BOOTP_LEN 240u
@@ -92,6 +112,31 @@ static inic_u8 *put_ie(inic_u8 *p, inic_u8 id, const inic_u8 *d, inic_u8 len)
 	if (len)
 		inic_memcpy(p, d, len);
 	return p + len;
+}
+
+static inic_u8 *put_rsn_ie(inic_u8 *p)
+{
+	return put_ie(p, EID_RSN, rsn_ie_ccmp_psk, sizeof(rsn_ie_ccmp_psk));
+}
+
+/* Check an RSN IE body for group CCMP, pairwise CCMP and AKM PSK. */
+static int rsn_ccmp_psk_ok(const inic_u8 *r, inic_u8 len)
+{
+	if (!r || len < 20)
+		return 0;
+	if (r[0] != 1 || r[1] != 0) /* version 1 */
+		return 0;
+	if (r[2] != 0x00 || r[3] != 0x0f || r[4] != 0xac || r[5] != 0x04)
+		return 0;
+	if (r[6] != 1 || r[7] != 0) /* one pairwise suite */
+		return 0;
+	if (r[8] != 0x00 || r[9] != 0x0f || r[10] != 0xac || r[11] != 0x04)
+		return 0;
+	if (r[12] != 1 || r[13] != 0) /* one AKM suite */
+		return 0;
+	if (r[14] != 0x00 || r[15] != 0x0f || r[16] != 0xac || r[17] != 0x02)
+		return 0;
+	return 1;
 }
 
 /*
@@ -203,7 +248,7 @@ inic_u32 inic_ap_build_beacon(const struct inic_ap *ap, inic_u8 *buf,
 	p += 8;
 	inic_put_le16(p, (inic_u16)ap->beacon_int);
 	p += 2;
-	inic_put_le16(p, CAP_ESS);
+	inic_put_le16(p, (inic_u16)(CAP_ESS | (ap->wpa ? CAP_PRIVACY : 0)));
 	p += 2;
 
 	if (ap->hidden && !probe_resp)
@@ -250,6 +295,8 @@ inic_u32 inic_ap_build_beacon(const struct inic_ap *ap, inic_u8 *buf,
 		p = put_ie(p, EID_EXT_RATES, rates_bg_ext,
 			   sizeof(rates_bg_ext));
 	}
+	if (ap->wpa)
+		p = put_rsn_ie(p);
 	return (inic_u32)(p - buf);
 }
 
@@ -291,7 +338,7 @@ static void send_assoc_resp(struct inic_ap *ap, const inic_u8 *da,
 				  reassoc ? ST_REASSOC_RESP : ST_ASSOC_RESP,
 				  da);
 
-	inic_put_le16(p, CAP_ESS);
+	inic_put_le16(p, (inic_u16)(CAP_ESS | (ap->wpa ? CAP_PRIVACY : 0)));
 	inic_put_le16(p + 2, status);
 	inic_put_le16(p + 4, status ? 0 : (inic_u16)(aid | 0xc000u));
 	p += 6;
@@ -302,6 +349,8 @@ static void send_assoc_resp(struct inic_ap *ap, const inic_u8 *da,
 		p = put_ie(p, EID_EXT_RATES, rates_bg_ext,
 			   sizeof(rates_bg_ext));
 	}
+	if (ap->wpa)
+		p = put_rsn_ie(p);
 	ap_send_mgmt(ap, (inic_u32)(p - tx_scratch), INIC_WIFI_TXF_ACK);
 }
 
@@ -417,6 +466,9 @@ static void rx_auth(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
 	s->flags = 0;
 	s->ps_count = 0;
 	s->ps_head = 0;
+	s->wpa_state = 0;
+	s->wpa_retries = 0;
+	inic_memset(s->tk, 0, sizeof(s->tk));
 	s->last_us = ap->now_us;
 	ap_refresh_beacon(ap);
 	send_auth(ap, sa, 0, 2, IEEE80211_STATUS_SUCCESS);
@@ -449,14 +501,26 @@ static void rx_assoc_req(struct inic_ap *ap, const inic_u8 *f, inic_u32 len,
 		send_assoc_resp(ap, sa, reassoc, IEEE80211_STATUS_RATES, 0);
 		return;
 	}
+	if (ap->wpa) {
+		inic_u8 rl = 0;
+		const inic_u8 *r = find_ie(f + off, len - off, EID_RSN, &rl);
+
+		if (!r || !rsn_ccmp_psk_ok(r, rl)) {
+			send_assoc_resp(ap, sa, reassoc, STATUS_INVALID_RSN, 0);
+			return;
+		}
+	}
 	s->state = INIC_AP_STA_ASSOC;
 	s->flags = flags;
 	s->ps_count = 0;
 	s->ps_head = 0;
+	s->wpa_state = 0;
 	s->last_us = ap->now_us;
 	ap_refresh_beacon(ap);
 	send_assoc_resp(ap, sa, reassoc, IEEE80211_STATUS_SUCCESS,
 			sta_aid(ap, s));
+	if (ap->wpa)
+		sta_wpa_start(ap, s);
 }
 
 static void rx_mgmt(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
@@ -500,6 +564,9 @@ static void rx_mgmt(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
 			s->flags &= (inic_u8)~STA_F_PS;
 			s->ps_count = 0;
 			s->ps_head = 0;
+			s->wpa_state = 0;
+			s->wpa_retries = 0;
+			inic_memset(s->tk, 0, sizeof(s->tk));
 			ap_refresh_beacon(ap);
 		}
 		break;
@@ -645,6 +712,330 @@ static inic_u32 ip_csum(const inic_u8 *p, inic_u32 len)
 	while (sum >> 16)
 		sum = (sum & 0xffffu) + (sum >> 16);
 	return (~sum) & 0xffffu;
+}
+
+/* ---- WPA2-PSK (CCMP) -------------------------------------------------- */
+
+static void replay_inc(inic_u8 r[8])
+{
+	int i;
+
+	for (i = 7; i >= 0; i--) {
+		r[i]++;
+		if (r[i])
+			break;
+	}
+}
+
+static inic_u32 ap_data_rate(const struct inic_ap *ap,
+			     const struct inic_ap_sta *s)
+{
+	return (ap->band5 || (s && (s->flags & STA_F_OFDM))) ?
+	       INIC_AP_TX_RATE_OFDM_12M : 3u /* CCK 11M */;
+}
+
+static void make_anonce(struct inic_ap *ap, struct inic_ap_sta *s)
+{
+	inic_u8 buf[64], h[20];
+	inic_u32 i = 0;
+
+	ap->nonce_ctr++;
+	inic_memcpy(buf + i, ap->mac, 6); i += 6;
+	inic_memcpy(buf + i, s->mac, 6); i += 6;
+	inic_memcpy(buf + i, &ap->nonce_ctr, 4); i += 4;
+	inic_memcpy(buf + i, &ap->now_us, 4); i += 4;
+	inic_memcpy(buf + i, ap->pmk, 32); i += 32;
+	inic_sha1(buf, i, h);
+	inic_memcpy(s->anonce, h, 20);
+	inic_sha1(h, 20, h);
+	inic_memcpy(s->anonce + 20, h, 12);
+}
+
+static void make_gtk(struct inic_ap *ap)
+{
+	inic_u8 buf[64], h[20];
+	inic_u32 i = 0;
+
+	inic_memcpy(buf + i, ap->pmk, 32); i += 32;
+	inic_memcpy(buf + i, ap->mac, 6); i += 6;
+	inic_memcpy(buf + i, ap->ssid, ap->ssid_len); i += ap->ssid_len;
+	inic_sha1(buf, i, h);
+	inic_memcpy(ap->gtk, h, 16);
+	ap->gtk_keyid = 1;
+}
+
+static void derive_ptk(struct inic_ap *ap, struct inic_ap_sta *s)
+{
+	inic_u8 data[76], ptk[48];
+	const inic_u8 *a = ap->mac, *b = s->mac;
+	const inic_u8 *n1 = s->anonce, *n2 = s->snonce, *t;
+
+	if (inic_memcmp(a, b, 6) > 0) {
+		t = a; a = b; b = t;
+	}
+	if (inic_memcmp(n1, n2, 32) > 0) {
+		t = n1; n1 = n2; n2 = t;
+	}
+	inic_memcpy(data, a, 6);
+	inic_memcpy(data + 6, b, 6);
+	inic_memcpy(data + 12, n1, 32);
+	inic_memcpy(data + 44, n2, 32);
+	inic_sha1_prf(ap->pmk, 32, "Pairwise key expansion", data, 76,
+		      ptk, 48);
+	inic_memcpy(s->kck, ptk, 16);
+	inic_memcpy(s->kek, ptk + 16, 16);
+	inic_memcpy(s->tk, ptk + 32, 16);
+}
+
+static inic_u32 eapol_format(struct inic_ap_sta *s, inic_u8 *e,
+			     inic_u16 key_info, const inic_u8 *replay,
+			     const inic_u8 *nonce, const inic_u8 *kd,
+			     inic_u32 kdlen, int add_mic)
+{
+	inic_u8 hash[20];
+	inic_u32 total;
+
+	if (99 + kdlen > EAPOL_KEY_MAX)
+		return 0;
+	inic_memset(e, 0, 99 + kdlen);
+	e[0] = 2; /* EAPOL version 2 */
+	e[1] = 3; /* EAPOL-Key */
+	put_be16(e + 2, 95 + kdlen);
+	e[4] = 2; /* RSN key descriptor */
+	put_be16(e + 5, key_info);
+	put_be16(e + 7, 16); /* CCMP key length */
+	inic_memcpy(e + 9, replay, 8);
+	if (nonce)
+		inic_memcpy(e + 17, nonce, 32);
+	put_be16(e + 97, kdlen);
+	if (kdlen)
+		inic_memcpy(e + 99, kd, kdlen);
+	total = 99 + kdlen;
+	if (add_mic) {
+		inic_hmac_sha1(s->kck, 16, e, total, hash);
+		inic_memcpy(e + 81, hash, 16);
+	}
+	return total;
+}
+
+static void ap_eapol_send(struct inic_ap *ap, struct inic_ap_sta *s,
+			  const inic_u8 *e, inic_u32 total, int protect)
+{
+	static inic_u8 plain[LLC_SNAP_LEN + EAPOL_KEY_MAX];
+	inic_u8 *b = tx_scratch;
+	inic_u32 i, plen, flen;
+
+	plen = LLC_SNAP_LEN + total;
+	if (plen > sizeof(plain) ||
+	    MGMT_HDR_LEN + 8 + plen + 8 > INIC_AP_FRAME_MAX)
+		return;
+	b[0] = 0x08; /* data */
+	b[1] = FC_FLAG_FROMDS | (protect ? FC_FLAG_PROT : 0);
+	b[2] = 0;
+	b[3] = 0;
+	inic_memcpy(b + 4, s->mac, 6);
+	inic_memcpy(b + 10, ap->mac, 6);
+	inic_memcpy(b + 16, ap->mac, 6);
+	ap_set_seq(ap, b);
+	for (i = 0; i < LLC_SNAP_LEN; i++)
+		plain[i] = (i < 6) ? (i < 2 ? 0xaa : (i == 2 ? 0x03 : 0x00)) :
+				    (i == 6 ? 0x88 : 0x8e);
+	inic_memcpy(plain + LLC_SNAP_LEN, e, total);
+	if (!protect) {
+		inic_memcpy(b + MGMT_HDR_LEN, plain, plen);
+		flen = MGMT_HDR_LEN + plen;
+	} else {
+		inic_u8 *ccmp = b + MGMT_HDR_LEN;
+
+		for (i = 6; i > 0; i--) {
+			s->tx_pn[i - 1]++;
+			if (s->tx_pn[i - 1])
+				break;
+		}
+		ccmp[0] = s->tx_pn[5];
+		ccmp[1] = s->tx_pn[4];
+		ccmp[2] = 0;
+		ccmp[3] = 0x20; /* ExtIV, key id 0 */
+		ccmp[4] = s->tx_pn[3];
+		ccmp[5] = s->tx_pn[2];
+		ccmp[6] = s->tx_pn[1];
+		ccmp[7] = s->tx_pn[0];
+		if (inic_ccmp_encrypt(s->tk, s->tx_pn, b, MGMT_HDR_LEN, 0,
+				      plain, plen, ccmp + 8))
+			return;
+		flen = MGMT_HDR_LEN + 8 + plen + 8;
+	}
+	if (!ap->ops.tx || ap->ops.tx(b, flen, ap_data_rate(ap, s),
+				      INIC_WIFI_TXF_ACK)) {
+		ap->dropped++;
+		return;
+	}
+	ap->eapol_tx++;
+}
+
+static void ap_send_msg1(struct inic_ap *ap, struct inic_ap_sta *s)
+{
+	inic_u8 e[128];
+	inic_u32 total;
+
+	total = eapol_format(s, e, 0x008a, s->replay, s->anonce,
+			     (const inic_u8 *)0, 0, 0);
+	if (total)
+		ap_eapol_send(ap, s, e, total, 0);
+	s->wpa_retry_us = ap->now_us;
+}
+
+static void sta_wpa_start(struct inic_ap *ap, struct inic_ap_sta *s)
+{
+	inic_memset(s->snonce, 0, sizeof(s->snonce));
+	inic_memset(s->kck, 0, sizeof(s->kck));
+	inic_memset(s->kek, 0, sizeof(s->kek));
+	inic_memset(s->tk, 0, sizeof(s->tk));
+	inic_memset(s->replay, 0, sizeof(s->replay));
+	inic_memset(s->tx_pn, 0, sizeof(s->tx_pn));
+	inic_memset(s->rx_pn, 0, sizeof(s->rx_pn));
+	inic_memset(s->gtk_rx_pn, 0, sizeof(s->gtk_rx_pn));
+	make_anonce(ap, s);
+	replay_inc(s->replay);
+	s->wpa_state = INIC_AP_WPA_WAIT_M2;
+	s->wpa_retries = 0;
+	ap_send_msg1(ap, s);
+}
+
+static void ap_send_msg3(struct inic_ap *ap, struct inic_ap_sta *s,
+			 int new_replay)
+{
+	inic_u8 plain[WPA_KD_MAX], wrapped[WPA_KD_MAX + 8];
+	inic_u8 e[160], *p = plain;
+	inic_u32 plen, total;
+
+	p = put_rsn_ie(p);
+	*p++ = 0xdd; /* GTK KDE: 00-0f-ac:1 */
+	*p++ = 22;
+	*p++ = 0x00;
+	*p++ = 0x0f;
+	*p++ = 0xac;
+	*p++ = 0x01;
+	*p++ = (inic_u8)(ap->gtk_keyid & 3);
+	*p++ = 0;
+	inic_memcpy(p, ap->gtk, 16);
+	p += 16;
+	plen = (inic_u32)(p - plain);
+	if (plen & 7) {
+		/*
+		 * Pad to a whole block for AES key wrap: the last KDE
+		 * starts with 0xdd and has zero length.
+		 */
+		plain[plen++] = 0xdd;
+		while (plen & 7)
+			plain[plen++] = 0;
+	}
+	if (plen > WPA_KD_MAX)
+		return;
+	if (inic_aes_wrap(s->kek, plain, plen, wrapped))
+		return;
+	if (new_replay)
+		replay_inc(s->replay);
+	total = eapol_format(s, e, 0x13ca, s->replay, s->anonce,
+			     wrapped, plen + 8, 1);
+	if (total)
+		ap_eapol_send(ap, s, e, total, 0);
+	s->wpa_retry_us = ap->now_us;
+}
+
+static int eapol_mic_ok(const struct inic_ap_sta *s, const inic_u8 *p,
+			inic_u32 len)
+{
+	inic_u8 buf[EAPOL_KEY_MAX], hash[20];
+
+	if (len < 99 || len > sizeof(buf))
+		return 0;
+	inic_memcpy(buf, p, len);
+	inic_memset(buf + 81, 0, 16); /* Key MIC */
+	inic_hmac_sha1(s->kck, 16, buf, len, hash);
+	return inic_memcmp(hash, p + 81, 16) == 0;
+}
+
+static void ap_handle_msg2(struct inic_ap *ap, struct inic_ap_sta *s,
+			   const inic_u8 *p, inic_u32 len)
+{
+	inic_u16 ki;
+
+	if (len < 99)
+		return;
+	ki = (inic_u16)(((inic_u16)p[5] << 8) | p[6]);
+	if ((ki & 7) != 2 || !(ki & 0x0008) || !(ki & 0x0100))
+		return;
+	if (ki & 0x0080) /* Key ACK must not be set in message 2 */
+		return;
+	if (ki & 0x0200) /* Secure belongs to message 4 */
+		return;
+	if (s->wpa_state != INIC_AP_WPA_WAIT_M2 &&
+	    s->wpa_state != INIC_AP_WPA_WAIT_M4)
+		return;
+	if (inic_memcmp(p + 9, s->replay, 8) != 0)
+		return;
+	inic_memcpy(s->snonce, p + 17, 32);
+	derive_ptk(ap, s);
+	if (!eapol_mic_ok(s, p, len))
+		return;
+	if (s->wpa_state == INIC_AP_WPA_WAIT_M2) {
+		s->wpa_state = INIC_AP_WPA_WAIT_M4;
+		ap_send_msg3(ap, s, 1);
+	} else {
+		ap_send_msg3(ap, s, 0); /* message 2 was resent */
+	}
+	s->wpa_retries = 0;
+}
+
+static void ap_handle_msg4(struct inic_ap_sta *s, const inic_u8 *p,
+			   inic_u32 len)
+{
+	inic_u16 ki;
+
+	if (len < 99)
+		return;
+	ki = (inic_u16)(((inic_u16)p[5] << 8) | p[6]);
+	if ((ki & 7) != 2 || !(ki & 0x0008) || !(ki & 0x0100) ||
+	    !(ki & 0x0200))
+		return;
+	if (s->wpa_state != INIC_AP_WPA_WAIT_M4 &&
+	    s->wpa_state != INIC_AP_WPA_READY)
+		return;
+	if (inic_memcmp(p + 9, s->replay, 8) != 0)
+		return;
+	if (!eapol_mic_ok(s, p, len))
+		return;
+	if (s->wpa_state != INIC_AP_WPA_READY) {
+		inic_memset(s->tx_pn, 0, sizeof(s->tx_pn));
+		inic_memset(s->rx_pn, 0, sizeof(s->rx_pn));
+		inic_memset(s->gtk_rx_pn, 0, sizeof(s->gtk_rx_pn));
+		s->wpa_state = INIC_AP_WPA_READY;
+	}
+}
+
+static void ap_eapol_rx(struct inic_ap *ap, struct inic_ap_sta *s,
+			const inic_u8 *p, inic_u32 len)
+{
+	inic_u16 ki;
+	inic_u32 elen;
+
+	if (len < 4 || p[1] != 3) /* EAPOL-Key */
+		return;
+	if (p[0] < 1 || p[0] > 3)
+		return;
+	elen = be16(p + 2) + 4u;
+	if (elen > len || elen < 99)
+		return;
+	ki = (inic_u16)(((inic_u16)p[5] << 8) | p[6]);
+	if ((ki & 7) != 2 || !(ki & 0x0008))
+		return;
+	if (!(ki & 0x0100))
+		return; /* stations never send message 1 */
+	if (ki & 0x0200)
+		ap_handle_msg4(s, p, elen);
+	else
+		ap_handle_msg2(ap, s, p, elen);
 }
 
 /*
@@ -869,10 +1260,11 @@ static int ap_icmp_rx(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
 
 int inic_ap_tx_eth(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
 {
+	static inic_u8 plain[LLC_SNAP_LEN + INIC_AP_DATA_MAX];
 	const inic_u8 *dst;
 	struct inic_ap_sta *s = (struct inic_ap_sta *)0;
 	inic_u8 *b = tx_scratch;
-	inic_u32 rate, flags, total;
+	inic_u32 rate, flags, total, plen, u;
 	int rc;
 
 	if (!ap->running)
@@ -885,30 +1277,73 @@ int inic_ap_tx_eth(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
 		s = sta_find(ap, dst);
 		if (!s || s->state != INIC_AP_STA_ASSOC)
 			return -3;
+		if (ap->wpa && s->wpa_state != INIC_AP_WPA_READY)
+			return -3;
 	}
 
 	b[0] = 0x08; /* data */
-	b[1] = 0x02; /* FromDS */
+	b[1] = (inic_u8)(FC_FLAG_FROMDS | (ap->wpa ? FC_FLAG_PROT : 0));
 	b[2] = 0;
 	b[3] = 0;
 	inic_memcpy(b + 4, dst, 6);       /* RA = DA */
 	inic_memcpy(b + 10, ap->mac, 6);  /* TA = BSSID */
 	inic_memcpy(b + 16, eth + 6, 6);  /* SA */
 	ap_set_seq(ap, b);
-	b[24] = 0xaa; /* LLC/SNAP */
-	b[25] = 0xaa;
-	b[26] = 0x03;
-	b[27] = 0;
-	b[28] = 0;
-	b[29] = 0;
-	b[30] = eth[12];
-	b[31] = eth[13];
-	inic_memcpy(b + MGMT_HDR_LEN + LLC_SNAP_LEN, eth + 14, len - 14);
-	total = MGMT_HDR_LEN + LLC_SNAP_LEN + (len - 14);
+	plain[0] = 0xaa; /* LLC/SNAP */
+	plain[1] = 0xaa;
+	plain[2] = 0x03;
+	plain[3] = 0;
+	plain[4] = 0;
+	plain[5] = 0;
+	plain[6] = eth[12];
+	plain[7] = eth[13];
+	inic_memcpy(plain + LLC_SNAP_LEN, eth + 14, len - 14);
+	plen = LLC_SNAP_LEN + (len - 14);
+
+	if (ap->wpa) {
+		inic_u8 *ccmp = b + MGMT_HDR_LEN;
+		inic_u8 *pn;
+		const inic_u8 *key;
+
+		total = MGMT_HDR_LEN + 8 + plen + 8;
+		if (total > INIC_AP_FRAME_MAX)
+			return -2;
+		if (s) {
+			pn = s->tx_pn;
+			key = s->tk;
+			ccmp[3] = 0x20; /* ExtIV, key id 0 */
+		} else {
+			pn = ap->gtk_tx_pn;
+			key = ap->gtk;
+			ccmp[3] = (inic_u8)(0x20 |
+					    ((ap->gtk_keyid & 3) << 6));
+		}
+		for (u = 6; u > 0; u--) {
+			pn[u - 1]++;
+			if (pn[u - 1])
+				break;
+		}
+		ccmp[0] = pn[5];
+		ccmp[1] = pn[4];
+		ccmp[2] = 0;
+		ccmp[4] = pn[3];
+		ccmp[5] = pn[2];
+		ccmp[6] = pn[1];
+		ccmp[7] = pn[0];
+		if (inic_ccmp_encrypt(key, pn, b, MGMT_HDR_LEN, 0,
+				      plain, plen, ccmp + 8)) {
+			ap->dropped++;
+			return -4;
+		}
+	} else {
+		total = MGMT_HDR_LEN + plen;
+		if (total > INIC_AP_FRAME_MAX)
+			return -2;
+		inic_memcpy(b + MGMT_HDR_LEN, plain, plen);
+	}
 
 	if (s) {
-		rate = (ap->band5 || (s->flags & STA_F_OFDM)) ?
-		       INIC_AP_TX_RATE_OFDM_12M : 3u /* CCK 11M */;
+		rate = ap_data_rate(ap, s);
 		flags = INIC_WIFI_TXF_ACK;
 	} else {
 		rate = mgmt_rate(ap);
@@ -945,9 +1380,10 @@ int inic_ap_tx_eth(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
 static void rx_data(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
 {
 	inic_u8 sub = (inic_u8)(f[0] >> 4), flags = f[1];
-	const inic_u8 *da, *sa, *p;
+	static inic_u8 plain[INIC_AP_FRAME_MAX];
+	const inic_u8 *da, *sa, *llc;
 	struct inic_ap_sta *s;
-	inic_u32 hdr, plen, elen;
+	inic_u32 hdr, plen, elen, llen;
 
 	if (len < MGMT_HDR_LEN || (flags & 0x03) != 0x01) {
 		ap->dropped++; /* only ToDS frames are meaningful for an AP */
@@ -982,27 +1418,100 @@ static void rx_data(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
 	}
 	if (sub & 0x04)
 		return; /* null/poll frames carry no data */
-	if (flags & 0x40) {
-		ap->dropped++; /* protected frame, encryption not supported */
-		return;
-	}
 
 	hdr = MGMT_HDR_LEN;
 	if (sub & 0x08)
 		hdr += 2; /* QoS control */
 	if ((sub & 0x08) && (flags & 0x80))
 		hdr += 4; /* HT control */
-	if (len < hdr + LLC_SNAP_LEN) {
+	if (len < hdr) {
 		ap->dropped++;
 		return;
 	}
-	p = f + hdr;
-	if (p[0] != 0xaa || p[1] != 0xaa || p[2] != 0x03 || p[3] || p[4] ||
-	    p[5]) {
+
+	if (!(flags & FC_FLAG_PROT)) {
+		llc = f + hdr;
+		llen = len - hdr;
+		if (llen >= LLC_SNAP_LEN && llc[0] == 0xaa &&
+		    llc[1] == 0xaa && llc[2] == 0x03 && !llc[3] &&
+		    !llc[4] && !llc[5] && llc[6] == 0x88 && llc[7] == 0x8e) {
+			ap->eapol_rx++;
+			if (ap->wpa)
+				ap_eapol_rx(ap, s, llc + LLC_SNAP_LEN,
+					    llen - LLC_SNAP_LEN);
+			return;
+		}
+		if (ap->wpa) {
+			ap->dropped++; /* WPA needs protected data */
+			return;
+		}
+	} else {
+		inic_u8 pn[6], keyid;
+		const inic_u8 *key;
+		inic_u8 *rpn;
+		inic_u32 outlen = 0;
+
+		if (!ap->wpa || s->wpa_state < INIC_AP_WPA_WAIT_M4) {
+			ap->dropped++;
+			return;
+		}
+		if (len < hdr + 8 + 8) {
+			ap->dropped++;
+			return;
+		}
+		/* CCMP header: PN0, PN1, 0, ExtIV|KeyID, PN2..PN5. */
+		keyid = (inic_u8)((f[hdr + 3] >> 6) & 3);
+		pn[5] = f[hdr + 0];
+		pn[4] = f[hdr + 1];
+		pn[3] = f[hdr + 4];
+		pn[2] = f[hdr + 5];
+		pn[1] = f[hdr + 6];
+		pn[0] = f[hdr + 7];
+		if (keyid == ap->gtk_keyid &&
+		    s->wpa_state == INIC_AP_WPA_READY) {
+			key = ap->gtk;
+			rpn = s->gtk_rx_pn;
+		} else {
+			key = s->tk;
+			rpn = s->rx_pn;
+		}
+		if (inic_memcmp(pn, rpn, 6) <= 0) {
+			ap->dropped++; /* replayed PN */
+			return;
+		}
+		if (inic_ccmp_decrypt(key, pn, f, hdr, 0, f + hdr + 8,
+				      len - hdr - 8, plain, &outlen) != 0) {
+			ap->dropped++;
+			return;
+		}
+		inic_memcpy(rpn, pn, 6);
+		llc = plain;
+		llen = outlen;
+		if (llen >= LLC_SNAP_LEN && llc[0] == 0xaa &&
+		    llc[1] == 0xaa && llc[2] == 0x03 && !llc[3] &&
+		    !llc[4] && !llc[5] && llc[6] == 0x88 && llc[7] == 0x8e) {
+			ap->eapol_rx++;
+			if (ap->wpa)
+				ap_eapol_rx(ap, s, llc + LLC_SNAP_LEN,
+					    llen - LLC_SNAP_LEN);
+			return;
+		}
+		if (s->wpa_state != INIC_AP_WPA_READY) {
+			ap->dropped++;
+			return;
+		}
+	}
+
+	if (llen < LLC_SNAP_LEN) {
 		ap->dropped++;
 		return;
 	}
-	plen = len - hdr - LLC_SNAP_LEN;
+	if (llc[0] != 0xaa || llc[1] != 0xaa || llc[2] != 0x03 ||
+	    llc[3] || llc[4] || llc[5]) {
+		ap->dropped++;
+		return;
+	}
+	plen = llen - LLC_SNAP_LEN;
 	elen = 14 + plen;
 	if (elen > INIC_AP_DATA_MAX) {
 		ap->dropped++;
@@ -1011,9 +1520,9 @@ static void rx_data(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
 
 	inic_memcpy(eth_scratch, da, 6);
 	inic_memcpy(eth_scratch + 6, sa, 6);
-	eth_scratch[12] = p[6];
-	eth_scratch[13] = p[7];
-	inic_memcpy(eth_scratch + 14, p + LLC_SNAP_LEN, plen);
+	eth_scratch[12] = llc[6];
+	eth_scratch[13] = llc[7];
+	inic_memcpy(eth_scratch + 14, llc + LLC_SNAP_LEN, plen);
 	ap->rx_data++;
 	if (ap_dhcp_rx(ap, eth_scratch, elen))
 		return;
@@ -1080,6 +1589,22 @@ void inic_ap_init(struct inic_ap *ap, const struct inic_ap_ops *ops,
 	inic_memcpy(ap->mac, mac, 6);
 }
 
+int inic_ap_set_pass(struct inic_ap *ap, const inic_u8 *pass, inic_u32 len)
+{
+	if (len == 0) {
+		ap->wpa = 0;
+		ap->pass_len = 0;
+		return 0;
+	}
+	if (!pass || len < 8 || len > INIC_AP_PASS_MAX)
+		return -2;
+	inic_memset(ap->pass, 0, sizeof(ap->pass));
+	inic_memcpy(ap->pass, pass, len);
+	ap->pass_len = (inic_u8)len;
+	ap->wpa = 1;
+	return 0;
+}
+
 void inic_ap_stop(struct inic_ap *ap)
 {
 	if (!ap->running)
@@ -1109,6 +1634,17 @@ void inic_ap_tick(struct inic_ap *ap, inic_u32 now_us)
 
 		if (!s->state)
 			continue;
+		if (ap->wpa && (s->wpa_state == INIC_AP_WPA_WAIT_M2 ||
+				s->wpa_state == INIC_AP_WPA_WAIT_M4) &&
+		    (inic_u32)(now_us - s->wpa_retry_us) >=
+		    INIC_AP_WPA_RETRY_US &&
+		    s->wpa_retries < INIC_AP_WPA_RETRIES) {
+			s->wpa_retries++;
+			if (s->wpa_state == INIC_AP_WPA_WAIT_M2)
+				ap_send_msg1(ap, s);
+			else
+				ap_send_msg3(ap, s, 0);
+		}
 		if ((inic_u32)(now_us - s->last_us) > INIC_AP_STA_TIMEOUT_US) {
 			if (s->state == INIC_AP_STA_ASSOC)
 				send_deauth(ap, s->mac, REASON_INACTIVITY);
@@ -1159,6 +1695,15 @@ int inic_ap_start(struct inic_ap *ap, inic_u32 channel, inic_u32 beacon_int,
 	ap->channel = channel;
 	ap->band5 = channel > 14;
 	ap->beacon_int = beacon_int;
+	ap->eapol_tx = 0;
+	ap->eapol_rx = 0;
+	ap->nonce_ctr = 0;
+	inic_memset(ap->gtk_tx_pn, 0, sizeof(ap->gtk_tx_pn));
+	if (ap->wpa) {
+		inic_pbkdf2_sha1(ap->pass, ap->pass_len, ap->ssid,
+				 ap->ssid_len, 4096, ap->pmk);
+		make_gtk(ap);
+	}
 
 	n = inic_ap_build_beacon(ap, beacon_scratch, sizeof(beacon_scratch), 0,
 				 (const inic_u8 *)0);
@@ -1194,6 +1739,9 @@ inic_u32 inic_ap_status(const struct inic_ap *ap, inic_u8 *out, inic_u32 max)
 	inic_put_le32(p + 28, ap->rx_data);
 	inic_put_le32(p + 32, ap->tx_data);
 	inic_put_le32(p + 36, ap->dropped);
+	inic_put_le32(p + 40, ap->wpa);
+	inic_put_le32(p + 44, ap->eapol_tx);
+	inic_put_le32(p + 48, ap->eapol_rx);
 	p += sizeof(h);
 
 	for (i = 0; i < INIC_AP_MAX_STA; i++) {
