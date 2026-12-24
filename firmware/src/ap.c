@@ -237,7 +237,7 @@ inic_u32 inic_ap_build_beacon(const struct inic_ap *ap, inic_u8 *buf,
 		p = put_ie(p, EID_TIM, tim, (inic_u8)(3 + tim_len));
 	}
 	if (!ap->band5) {
-		tmp[0] = 0; /* no non-ERP stations, no protection */
+		tmp[0] = 0x04; /* WLAN_ERP_BARKER_PREAMBLE: long preamble only */
 		p = put_ie(p, EID_ERP, tmp, 1);
 		p = put_ie(p, EID_EXT_RATES, rates_bg_ext,
 			   sizeof(rates_bg_ext));

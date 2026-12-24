@@ -135,14 +135,17 @@ static int fake_wifi_init(void)
 
 
 static int fake_ap_rc;
+static int fake_ap_radio = -99;
 static unsigned int fake_ap_ch, fake_ap_bi, fake_ap_flags, fake_ap_ssid_len;
 static unsigned char fake_ap_ssid[40];
 static unsigned int fake_ap_eth_len;
 
-static int fake_ap_start(inic_u32 channel, inic_u32 beacon_int, inic_u32 flags,
-			 const inic_u8 *ssid, inic_u32 ssid_len,
-			 inic_u8 bssid[6], inic_u32 *beacon_int_out)
+static int fake_ap_start(int radio, inic_u32 channel, inic_u32 beacon_int,
+			 inic_u32 flags, const inic_u8 *ssid,
+			 inic_u32 ssid_len, inic_u8 bssid[6],
+			 inic_u32 *beacon_int_out)
 {
+	fake_ap_radio = radio;
 	fake_ap_ch = channel;
 	fake_ap_bi = beacon_int;
 	fake_ap_flags = flags;
@@ -155,13 +158,15 @@ static int fake_ap_start(inic_u32 channel, inic_u32 beacon_int, inic_u32 flags,
 	return 0;
 }
 
-static int fake_ap_stop(void)
+static int fake_ap_stop(int radio)
 {
+	fake_ap_radio = radio;
 	return fake_ap_rc;
 }
 
-static inic_u32 fake_ap_status(inic_u8 *out, inic_u32 max)
+static inic_u32 fake_ap_status(int radio, inic_u8 *out, inic_u32 max)
 {
+	fake_ap_radio = radio;
 	(void)max;
 	if (fake_ap_rc)
 		return 0;
@@ -169,8 +174,9 @@ static inic_u32 fake_ap_status(inic_u8 *out, inic_u32 max)
 	return 40;
 }
 
-static int fake_ap_tx_eth(const inic_u8 *eth, inic_u32 len)
+static int fake_ap_tx_eth(int radio, const inic_u8 *eth, inic_u32 len)
 {
+	fake_ap_radio = radio;
 	(void)eth;
 	fake_ap_eth_len = len;
 	return fake_ap_rc;
@@ -526,12 +532,14 @@ int main(void)
 	proto.ap_status = fake_ap_status;
 	proto.ap_tx_eth = fake_ap_tx_eth;
 	fake_ap_rc = 0;
-	memset(req2, 0, 48);
+	fake_ap_radio = -99;
+	memset(req2, 0, sizeof(struct inic_ap_start_req));
 	inic_put_le32(req2 + 0, 11);
 	inic_put_le32(req2 + 4, 0);
 	inic_put_le32(req2 + 8, INIC_AP_F_HIDDEN);
 	inic_put_le32(req2 + 12, 6);
 	memcpy(req2 + 16, "mynet!", 6);
+	inic_put_le32(req2 + 48, INIC_AP_RADIO_AUTO);
 	len = make_req(req, INIC_MSG_AP_START, INIC_F_REQ, 125, req2,
 		       sizeof(struct inic_ap_start_req));
 	if (inic_proto_handle(&proto, req, len) != 0 ||
@@ -543,6 +551,7 @@ int main(void)
 	    memcmp(last_tx + 28, "\x00\x11\x22\x33\x44\x55", 6) != 0 ||
 	    inic_get_le32(last_tx + 36) != 100 ||
 	    fake_ap_ch != 11 || fake_ap_flags != INIC_AP_F_HIDDEN ||
+	    fake_ap_radio != -1 ||
 	    fake_ap_ssid_len != 6 || memcmp(fake_ap_ssid, "mynet!", 6) != 0)
 		return 43;
 	/* Hook failure becomes an ERR response carrying the status. */
@@ -578,21 +587,57 @@ int main(void)
 	    last_tx_len != 60 || last_tx[20] != 0xa5 ||
 	    inic_get_le16(last_tx + 6) != INIC_F_RSP)
 		return 48;
-	/* AP_DATA hands the Ethernet frame over and reports the status. */
-	memset(req2, 0x42, 100);
-	len = make_req(req, INIC_MSG_AP_DATA, INIC_F_REQ, 131, req2, 100);
+	/* AP_DATA hands the radio word + Ethernet frame over, reports the status. */
+	memset(req2, 0x42, 104);
+	inic_put_le32(req2 + 0, INIC_AP_RADIO_AUTO);
+	fake_ap_radio = -99;
+	len = make_req(req, INIC_MSG_AP_DATA, INIC_F_REQ, 131, req2, 104);
 	if (inic_proto_handle(&proto, req, len) != 0 ||
-	    fake_ap_eth_len != 100 || last_tx_len != 24 ||
+	    fake_ap_eth_len != 100 || fake_ap_radio != -1 || last_tx_len != 24 ||
 	    inic_get_le16(last_tx + 6) != INIC_F_RSP ||
 	    inic_get_le32(last_tx + 20) != 0)
 		return 49;
 	fake_ap_rc = -3;
-	len = make_req(req, INIC_MSG_AP_DATA, INIC_F_REQ, 132, req2, 100);
+	len = make_req(req, INIC_MSG_AP_DATA, INIC_F_REQ, 132, req2, 104);
 	if (inic_proto_handle(&proto, req, len) != 0 ||
 	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR) ||
 	    inic_get_le32(last_tx + 20) != (unsigned int)-3)
 		return 50;
 	fake_ap_rc = 0;
+	/* Radio selection reaches the hooks. */
+	memset(req2, 0, sizeof(struct inic_ap_start_req));
+	inic_put_le32(req2 + 0, 11);
+	inic_put_le32(req2 + 12, 6);
+	memcpy(req2 + 16, "mynet!", 6);
+	fake_ap_radio = -99;
+	inic_put_le32(req2 + 48, INIC_AP_RADIO1);
+	len = make_req(req, INIC_MSG_AP_START, INIC_F_REQ, 135, req2,
+		       sizeof(struct inic_ap_start_req));
+	if (inic_proto_handle(&proto, req, len) != 0 || fake_ap_radio != 1)
+		return 53;
+	inic_put_le32(req2 + 0, INIC_AP_RADIO1);
+	len = make_req(req, INIC_MSG_AP_STATUS, INIC_F_REQ, 136, req2, 4);
+	if (inic_proto_handle(&proto, req, len) != 0 || fake_ap_radio != 1 ||
+	    last_tx_len != 60)
+		return 54;
+	inic_put_le32(req2 + 0, INIC_AP_RADIO0);
+	len = make_req(req, INIC_MSG_AP_STOP, INIC_F_REQ, 137, req2, 4);
+	if (inic_proto_handle(&proto, req, len) != 0 || fake_ap_radio != 0)
+		return 55;
+	memset(req2, 0x42, 104);
+	inic_put_le32(req2 + 0, INIC_AP_RADIO1);
+	fake_ap_radio = -99;
+	len = make_req(req, INIC_MSG_AP_DATA, INIC_F_REQ, 138, req2, 104);
+	if (inic_proto_handle(&proto, req, len) != 0 || fake_ap_radio != 1 ||
+	    fake_ap_eth_len != 100)
+		return 56;
+	/* A bad radio number is rejected before the hook. */
+	inic_put_le32(req2 + 0, 7);
+	fake_ap_radio = -99;
+	len = make_req(req, INIC_MSG_AP_DATA, INIC_F_REQ, 139, req2, 104);
+	if (inic_proto_handle(&proto, req, len) != 0 ||
+	    !(inic_get_le16(last_tx + 6) & INIC_F_ERR) || fake_ap_radio != -99)
+		return 57;
 	/* Without hooks every AP message answers ERR. */
 	proto.ap_start = NULL;
 	proto.ap_stop = NULL;

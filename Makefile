@@ -15,7 +15,7 @@ $(BUILD):
 	mkdir -p $(BUILD)
 
 $(BUILD)/inicctl: tools/inicctl.c include/inic_proto.h | $(BUILD)
-	$(CC) $(CFLAGS) $< -o $@
+	$(CC) $(CFLAGS) -D_GNU_SOURCE $< -o $@
 
 $(BUILD)/inic_boot: tools/inic_boot.c | $(BUILD)
 	$(CC) $(CFLAGS) -D_GNU_SOURCE $< -o $@

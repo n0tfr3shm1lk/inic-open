@@ -14,13 +14,13 @@ struct inic_proto {
 		       inic_u32 len, struct inic_wifi_tx_rsp *rsp);
 	int (*wifi_rx)(struct inic_wifi_rx_rsp *rsp, inic_u8 *frame,
 		       inic_u32 maxlen);
-	/* Access point hooks (all optional). */
-	int (*ap_start)(inic_u32 channel, inic_u32 beacon_int, inic_u32 flags,
-			const inic_u8 *ssid, inic_u32 ssid_len,
+	/* Access point hooks (all optional). `radio` is -1 for auto, 0 or 1. */
+	int (*ap_start)(int radio, inic_u32 channel, inic_u32 beacon_int,
+			inic_u32 flags, const inic_u8 *ssid, inic_u32 ssid_len,
 			inic_u8 bssid[6], inic_u32 *beacon_int_out);
-	int (*ap_stop)(void);
-	inic_u32 (*ap_status)(inic_u8 *out, inic_u32 max);
-	int (*ap_tx_eth)(const inic_u8 *eth, inic_u32 len);
+	int (*ap_stop)(int radio);
+	inic_u32 (*ap_status)(int radio, inic_u8 *out, inic_u32 max);
+	int (*ap_tx_eth)(int radio, const inic_u8 *eth, inic_u32 len);
 	int (*mem_read)(inic_u32 addr, void *dst, inic_u32 len);
 	int (*mem_write)(inic_u32 addr, const void *src, inic_u32 len);
 	int (*eeprom_set)(const inic_u8 *data, inic_u32 len);

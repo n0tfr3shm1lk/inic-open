@@ -187,10 +187,10 @@ RT3883 (66/69/70/73/62/63/64), RFCSR 1/6/8/9/11/12/13/30/31/32/34/36/39/44/45
 
 | Тип | Значення | Запит | Відповідь |
 |-----|----------|-------|-----------|
-| `AP_START`  | 17 | `inic_ap_start_req` (48 байт) | `inic_ap_start_rsp` |
-| `AP_STOP`   | 18 | порожній | порожня |
-| `AP_STATUS` | 19 | порожній | `inic_ap_status_hdr` + `nsta` x `inic_ap_sta_info` |
-| `AP_DATA`   | 20 | Ethernet-кадр у повітря | `s32 status` |
+| `AP_START`  | 17 | `inic_ap_start_req` (52 байти) | `inic_ap_start_rsp` |
+| `AP_STOP`   | 18 | `u32 radio` (порожній = усі) | порожня |
+| `AP_STATUS` | 19 | `u32 radio` (порожній = поточний) | `inic_ap_status_hdr` + `nsta` x `inic_ap_sta_info` |
+| `AP_DATA`   | 20 | `u32 radio` + Ethernet-кадр у повітря | `s32 status` |
 
 ```c
 struct inic_ap_start_req {      /* всі поля little-endian */
@@ -199,6 +199,7 @@ struct inic_ap_start_req {      /* всі поля little-endian */
     u32 flags;                  /* INIC_AP_F_HIDDEN = 1: порожній SSID у beacon */
     u32 ssid_len;               /* 1..32 */
     u8  ssid[32];
+    u32 radio;                  /* 0 = radio0, 1 = radio1, 0xffffffff = авто */
 };
 struct inic_ap_start_rsp { s32 status; u32 channel; u8 bssid[8]; u32 beacon_int; };
 struct inic_ap_status_hdr {     /* зміщення: 0 running, 4 channel, 8 bssid[8], */
@@ -215,23 +216,32 @@ struct inic_ap_sta_info { u8 mac[6]; u16 aid; u32 state; u32 rx_frames; u32 tx_f
 `-2` некоректний кадр, `-3` невідома станція, `-4` помилка передачі.
 
 Кадри `AP_DATA` у напрямку адаптер -> хост приходять без запиту
-(`INIC_F_RSP`, `seq = 0`, як `LOG`) і містять Ethernet-кадр від асоційованої
-станції. Через `INIC_MAX_PAYLOAD = 1024` кадр має бути не більший за 1024
-байти, тому MTU через цей канал близько 1000 байт.
+(`INIC_F_RSP`, `seq = 0`, як `LOG`) і містять `u32 radio` + Ethernet-кадр від
+асоційованої станції. Через `INIC_MAX_PAYLOAD = 1024` кадр має бути не більший
+за 1024 байти (разом із полем radio), тому MTU через цей канал близько 1000 байт.
+
+Радіо: **radio0** — RT3883/RF3853 (5 ГГц), **radio1** — RT5392L (2.4 ГГц).
+Обидві можуть працювати одночасно: кожна має власну AP (свій BSSID, станції,
+лічильники). Порожній або `INIC_AP_RADIO_AUTO` (`0xffffffff`) вибирає радіо:
+`AP_START` — за каналом (1..14 -> radio1), решта команд — ту AP, яку запустили
+останньою. Щоб керувати радіо явно, `inicctl` приймає аргумент `radio0` або
+`radio1`. `AP_START` з 48-байтовим запитом (без поля `radio`) досі працює як
+`INIC_AP_RADIO_AUTO`.
 
 Порядок запуску: `EEPROM` (MAC) -> `WIFI_INIT` -> `AP_START`. `AP_START` сам
-викликає вибір каналу. Канали 1..14 використовують radio1 (RT5392L, 2.4 ГГц),
-інші канали — radio0 (RT3883/RF3853, 5 ГГц). Поки AP запущена, прошивка сама
-вичитує кільце RX, тож `WIFI_RX` більше не підходить для ручного читання кадрів.
+викликає вибір каналу. Поки AP запущена, прошивка сама вичитує кільце RX, тож
+`WIFI_RX` більше не підходить для ручного читання кадрів.
 
 ```sh
 inicctl wifi-init
 inicctl ap-start 6 mynet            # 2.4 ГГц (radio1), SSID "mynet"
 inicctl ap-start 36 mynet hidden 200  # 5 ГГц (radio0), прихований SSID, 200 TU
-inicctl ap-status
-inicctl ap-data <hex_eth_frame>     # Ethernet-кадр у повітря через активний AP
-inicctl listen 10                   # кадри AP_DATA від станцій
-inicctl ap-stop
+inicctl ap-status                   # AP, яку запустили останньою
+inicctl ap-status radio0            # явно 5 ГГц
+inicctl ap-data radio1 <hex_eth_frame>  # Ethernet-кадр у повітря через 2.4 ГГц
+inicctl listen 10                   # кадри AP_DATA від станцій (з номером радіо)
+inicctl ap-stop radio0              # зупинити лише 5 ГГц
+inicctl ap-stop                     # зупинити обидві AP
 ```
 
 ### Що реалізовано

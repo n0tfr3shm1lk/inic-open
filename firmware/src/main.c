@@ -42,35 +42,45 @@ void inic_arch_init(void)
 
 /* ---- access point glue ---------------------------------------------- */
 
-static struct inic_ap g_ap;
+/*
+ * One AP port per radio: port 0 is the 5 GHz radio (RT3883), port 1 is the
+ * 2.4 GHz radio (RT5392L). Both ports can run at the same time.
+ */
+struct ap_port {
+	struct inic_ap ap;
+	inic_u8 rx_buf[2048];
+	int radio;
+	inic_u32 time_us;
+	inic_u32 tsf_last;
+	inic_u32 tbtt_last;
+	int tbtt_seen;
+};
+
+static struct ap_port g_port[2];
 static struct inic_proto *g_proto;
-static inic_u8 g_ap_rx_buf[2048];
-static int g_ap_radio;
-static inic_u32 g_ap_time_us;
-static inic_u32 g_ap_tsf_last;
-static inic_u32 g_tbtt_last;
-static int g_tbtt_seen;
+static int g_ap_cur = -1; /* port started last: the default for AP_* */
 
 /*
  * Monotonic time for the AP. The hardware TSF restarts whenever the beacon
  * template is reloaded (inic_wifi_beacon_set disables TSF ticking), so only
  * forward deltas are accumulated here.
  */
-static inic_u32 ap_time_us(void)
+static inic_u32 ap_port_time_us(struct ap_port *p)
 {
-	inic_u32 raw = (g_ap_radio == 1) ? inic_wifi53_tsf() : inic_wifi_tsf();
-	inic_u32 delta = raw - g_ap_tsf_last;
+	inic_u32 raw = (p->radio == 1) ? inic_wifi53_tsf() : inic_wifi_tsf();
+	inic_u32 delta = raw - p->tsf_last;
 
 	if (delta > 0x80000000u)
 		delta = 0; /* TSF went backwards: it was restarted */
-	g_ap_time_us += delta;
-	g_ap_tsf_last = raw;
-	return g_ap_time_us;
+	p->time_us += delta;
+	p->tsf_last = raw;
+	return p->time_us;
 }
 
-static int ap_glue_tx(const inic_u8 *frame, inic_u32 len, inic_u32 rate,
+static int ap_port_tx(int n, const inic_u8 *frame, inic_u32 len, inic_u32 rate,
 		      inic_u32 flags)
 {
+	struct ap_port *p = &g_port[n];
 	struct inic_wifi_tx_req req;
 	struct inic_wifi_tx_rsp rsp;
 	int rc;
@@ -78,152 +88,191 @@ static int ap_glue_tx(const inic_u8 *frame, inic_u32 len, inic_u32 rate,
 	req.rate = rate;
 	req.flags = flags;
 	inic_memset(&rsp, 0, sizeof(rsp));
-	if (g_ap_radio == 1)
+	if (p->radio == 1)
 		rc = inic_wifi53_tx(&req, frame, len, &rsp);
 	else
 		rc = inic_wifi_tx(&req, frame, len, &rsp);
 	return rc ? rc : rsp.status;
 }
 
-static int ap_glue2_set_channel(int channel)
+static int ap_port_set_channel(int n, int channel)
 {
-	return inic_wifi53_set_channel(channel);
+	return (g_port[n].radio == 1) ? inic_wifi53_set_channel(channel) :
+					inic_wifi_set_channel(channel);
 }
 
-static int ap_glue1_beacon_set(const inic_u8 *frame, inic_u32 len,
-			       inic_u32 interval_tu, int band5)
+static int ap_port_beacon_set(int n, const inic_u8 *frame, inic_u32 len,
+			      inic_u32 interval_tu, int band5)
 {
-	int rc = inic_wifi_beacon_set(frame, len, interval_tu, band5);
+	struct ap_port *p = &g_port[n];
+	int rc = (p->radio == 1) ?
+		 inic_wifi53_beacon_set(frame, len, interval_tu, band5) :
+		 inic_wifi_beacon_set(frame, len, interval_tu, band5);
 
-	g_tbtt_seen = 0; /* wait for a real TBTT, not the reload */
+	p->tbtt_seen = 0; /* wait for a real TBTT, not the reload */
 	return rc;
 }
 
-static int ap_glue2_beacon_set(const inic_u8 *frame, inic_u32 len,
-			       inic_u32 interval_tu, int band5)
+static void ap_port_beacon_stop(int n)
 {
-	int rc = inic_wifi53_beacon_set(frame, len, interval_tu, band5);
-
-	g_tbtt_seen = 0;
-	return rc;
+	if (g_port[n].radio == 1)
+		inic_wifi53_beacon_stop();
+	else
+		inic_wifi_beacon_stop();
 }
 
-static void ap_glue2_beacon_stop(void)
+static void ap_port_to_host(int n, const inic_u8 *eth, inic_u32 len)
 {
-	inic_wifi53_beacon_stop();
+	unsigned char buf[INIC_MAX_PAYLOAD];
+	inic_u32 nlen = len + 4;
+
+	if (!g_proto || nlen > sizeof(buf))
+		return;
+	inic_put_le32(buf, (inic_u32)n);
+	inic_memcpy(buf + 4, eth, len);
+	inic_proto_send(g_proto, INIC_MSG_AP_DATA, INIC_F_RSP, 0, buf, nlen);
 }
 
-static void ap_glue_to_host(const inic_u8 *eth, inic_u32 len)
-{
-	if (g_proto)
-		inic_proto_send(g_proto, INIC_MSG_AP_DATA, INIC_F_RSP, 0, eth,
-				len);
-}
-
-
-static const struct inic_ap_ops ap_ops0 = {
-	.set_channel = inic_wifi_set_channel,
-	.tx = ap_glue_tx,
-	.beacon_set = ap_glue1_beacon_set,
-	.beacon_stop = inic_wifi_beacon_stop,
-	.to_host = ap_glue_to_host,
+#define AP_PORT_OPS(N)								\
+static int ap_tx##N(const inic_u8 *f, inic_u32 l, inic_u32 r, inic_u32 fl)	\
+{ return ap_port_tx(N, f, l, r, fl); }					\
+static int ap_chan##N(int ch) { return ap_port_set_channel(N, ch); }		\
+static int ap_bcn##N(const inic_u8 *f, inic_u32 l, inic_u32 i, int b5)	\
+{ return ap_port_beacon_set(N, f, l, i, b5); }				\
+static void ap_bcnstop##N(void) { ap_port_beacon_stop(N); }			\
+static void ap_host##N(const inic_u8 *e, inic_u32 l)			\
+{ ap_port_to_host(N, e, l); }						\
+static const struct inic_ap_ops ap_ops##N = {				\
+	.set_channel = ap_chan##N,						\
+	.tx = ap_tx##N,							\
+	.beacon_set = ap_bcn##N,						\
+	.beacon_stop = ap_bcnstop##N,						\
+	.to_host = ap_host##N,							\
 };
 
-static const struct inic_ap_ops ap_ops1 = {
-	.set_channel = ap_glue2_set_channel,
-	.tx = ap_glue_tx,
-	.beacon_set = ap_glue2_beacon_set,
-	.beacon_stop = ap_glue2_beacon_stop,
-	.to_host = ap_glue_to_host,
-};
+AP_PORT_OPS(0)
+AP_PORT_OPS(1)
 
-static int ap_glue_start(inic_u32 channel, inic_u32 beacon_int,
+static int ap_glue_start(int radio, inic_u32 channel, inic_u32 beacon_int,
 			 inic_u32 flags, const inic_u8 *ssid,
 			 inic_u32 ssid_len, inic_u8 bssid[6],
 			 inic_u32 *beacon_int_out)
 {
+	struct ap_port *p;
 	inic_u8 mac[6];
-	int rc;
+	int rc, n;
 
-	inic_ap_stop(&g_ap);
-	if (channel <= 14) {
+	n = (radio >= 0) ? radio : (channel <= 14 ? 1 : 0);
+	if (n != 0 && n != 1)
+		return -2;
+	if (n == 1 && (channel < 1 || channel > 14))
+		return -2;
+	if (n == 0 && channel <= 14)
+		return -2;
+	p = &g_port[n];
+	inic_ap_stop(&p->ap);
+	if (p->radio == 1) {
 		if (inic_wifi53_init())
 			return -5;
 		if (inic_wifi53_get_mac(mac))
 			return -5;
-		inic_ap_init(&g_ap, &ap_ops1, mac);
-		g_ap_radio = 1;
 	} else {
 		if (inic_wifi_get_mac(mac))
 			return -5;
-		inic_ap_init(&g_ap, &ap_ops0, mac);
-		g_ap_radio = 0;
 	}
-	rc = inic_ap_start(&g_ap, channel, beacon_int, flags, ssid, ssid_len,
+	inic_ap_init(&p->ap, (p->radio == 1) ? &ap_ops1 : &ap_ops0, mac);
+	rc = inic_ap_start(&p->ap, channel, beacon_int, flags, ssid, ssid_len,
 			   beacon_int_out);
 	if (!rc) {
-		inic_memcpy(bssid, g_ap.mac, 6);
-		g_ap_time_us = 0;
-		g_ap_tsf_last = (g_ap_radio == 1) ? inic_wifi53_tsf() :
-				inic_wifi_tsf();
-		g_tbtt_seen = 0;
+		inic_memcpy(bssid, p->ap.mac, 6);
+		p->time_us = 0;
+		p->tsf_last = (p->radio == 1) ? inic_wifi53_tsf() :
+						inic_wifi_tsf();
+		p->tbtt_seen = 0;
+		g_ap_cur = n;
 	}
 	return rc;
 }
 
-static int ap_glue_stop(void)
+static int ap_glue_stop(int radio)
 {
-	inic_ap_stop(&g_ap);
+	int n;
+
+	if (radio < 0) {
+		for (n = 0; n < 2; n++)
+			inic_ap_stop(&g_port[n].ap);
+		g_ap_cur = -1;
+		return 0;
+	}
+	if (radio > 1)
+		return -2;
+	inic_ap_stop(&g_port[radio].ap);
+	if (g_ap_cur == radio)
+		g_ap_cur = -1;
 	return 0;
 }
 
-static inic_u32 ap_glue_status(inic_u8 *out, inic_u32 max)
+static inic_u32 ap_glue_status(int radio, inic_u8 *out, inic_u32 max)
 {
-	return inic_ap_status(&g_ap, out, max);
+	int n = (radio >= 0) ? radio : g_ap_cur;
+
+	if (n < 0 || n > 1)
+		return 0;
+	return inic_ap_status(&g_port[n].ap, out, max);
 }
 
-static int ap_glue_tx_eth(const inic_u8 *eth, inic_u32 len)
+static int ap_glue_tx_eth(int radio, const inic_u8 *eth, inic_u32 len)
 {
-	return inic_ap_tx_eth(&g_ap, eth, len);
+	int n = (radio >= 0) ? radio : g_ap_cur;
+
+	if (n < 0 || n > 1)
+		return -1;
+	return inic_ap_tx_eth(&g_port[n].ap, eth, len);
 }
 
-/* Drain the Wi-Fi RX ring into the AP state machine. */
+/* Drain the Wi-Fi RX rings into the AP state machines. */
 static void ap_poll(void)
 {
 	struct inic_wifi_rx_rsp rsp;
-	unsigned int budget;
+	unsigned int budget, n;
 
-	if (!g_ap.running)
-		return;
-	inic_ap_tick(&g_ap, ap_time_us());
-	{
-		/*
-		 * TBTT_TIMER counts down to the next beacon and reloads past
-		 * the top when the beacon (and DTIM) was sent. A rise means
-		 * a new beacon went out; the first value after a template
-		 * reload is only the baseline.
-		 */
-		inic_u32 tbtt = (g_ap_radio == 1) ? inic_wifi53_tbtt_us() :
-				inic_wifi_tbtt_us();
+	for (n = 0; n < 2; n++) {
+		struct ap_port *p = &g_port[n];
 
-		if (!g_tbtt_seen) {
-			g_tbtt_last = tbtt;
-			g_tbtt_seen = 1;
-		} else if (tbtt > g_tbtt_last) {
-			g_tbtt_last = tbtt;
-			inic_ap_dtim(&g_ap);
-		} else {
-			g_tbtt_last = tbtt;
+		if (!p->ap.running)
+			continue;
+		inic_ap_tick(&p->ap, ap_port_time_us(p));
+		{
+			/*
+			 * TBTT_TIMER counts down to the next beacon and reloads
+			 * past the top when the beacon (and DTIM) was sent. A
+			 * rise means a new beacon went out; the first value
+			 * after a template reload is only the baseline.
+			 */
+			inic_u32 tbtt = (p->radio == 1) ?
+				inic_wifi53_tbtt_us() : inic_wifi_tbtt_us();
+
+			if (!p->tbtt_seen) {
+				p->tbtt_last = tbtt;
+				p->tbtt_seen = 1;
+			} else if (tbtt > p->tbtt_last) {
+				p->tbtt_last = tbtt;
+				inic_ap_dtim(&p->ap);
+			} else {
+				p->tbtt_last = tbtt;
+			}
 		}
-	}
-	for (budget = 0; budget < 8; budget++) {
-		int rc = (g_ap_radio == 1) ?
-			inic_wifi53_rx(&rsp, g_ap_rx_buf, sizeof(g_ap_rx_buf)) :
-			inic_wifi_rx(&rsp, g_ap_rx_buf, sizeof(g_ap_rx_buf));
+		for (budget = 0; budget < 8; budget++) {
+			int rc = (p->radio == 1) ?
+				inic_wifi53_rx(&rsp, p->rx_buf,
+					       sizeof(p->rx_buf)) :
+				inic_wifi_rx(&rsp, p->rx_buf,
+					     sizeof(p->rx_buf));
 
-		if (rc || rsp.status)
-			break;
-		inic_ap_rx(&g_ap, g_ap_rx_buf, rsp.len);
+			if (rc || rsp.status)
+				break;
+			inic_ap_rx(&p->ap, p->rx_buf, rsp.len);
+		}
 	}
 }
 
@@ -250,7 +299,10 @@ int main(void)
 	{
 		static const inic_u8 zero_mac[6];
 
-		inic_ap_init(&g_ap, &ap_ops0, zero_mac);
+		inic_ap_init(&g_port[0].ap, &ap_ops0, zero_mac);
+		g_port[0].radio = 0;
+		inic_ap_init(&g_port[1].ap, &ap_ops1, zero_mac);
+		g_port[1].radio = 1;
 		g_proto = &proto;
 		proto.ap_start = ap_glue_start;
 		proto.ap_stop = ap_glue_stop;

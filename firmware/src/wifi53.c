@@ -190,7 +190,7 @@ static int r53_wait(inic_u32 off, inic_u32 mask, inic_u32 want)
  * RT5392 BBP access goes through the MCU BBP agent: write the command to
  * H2M_BBP_AGENT, then trigger MCU command 0x80 with H2M_MAILBOX_CSR set to
  * 0x01000000.  This is what the vendor driver does (FUN_80057964); direct
- * BBP_CSR_CFG (0x101c) access does not work on RT5392.
+ * BBP_CSR_CFG (0x101c) access does not write all registers on RT5392.
  */
 #define BBP_AGENT_CMD_WRITE 0x000a0000u
 #define BBP_AGENT_CMD_READ  0x000b0000u
@@ -491,7 +491,7 @@ static void r53_init_rfcsr(void)
 	r53_rfcsr_write(27, 0x42);
 	r53_bbp_read(3);
 	r53_bbp_read(4);
-	r53_bbp_write(4, 0x50);
+	r53_bbp_write(4, 0x40); /* MAC_IF_CTRL=1, BANDWIDTH=0 (HT20) */
 	r53_bbp_write(3, 0x28);
 
 	/* led_open_drain_enable */
@@ -800,16 +800,16 @@ int inic_wifi53_rx(struct inic_wifi_rx_rsp *rsp, inic_u8 *frame, inic_u32 maxlen
 	if (len > maxlen)
 		len = maxlen;
 
-	if (d[3] & 0x4000u) {
-		hdrlen = 24;
+	if (d[3] & 0x4000u) {		hdrlen = 24;
 		if (len >= 2) {
 			inic_u8 fc0 = buf[0];
-			if ((fc0 & 0x0c) == 0x08)
+			if ((fc0 & 0x0c) == 0x08) {
 				hdrlen += 2;
-			if (fc0 & 0x80)
-				hdrlen += 2;
-			if (fc0 & 0x03)
-				hdrlen += 2;
+				if (fc0 & 0x80)
+					hdrlen += 2;
+				if (fc0 & 0x03)
+					hdrlen += 2;
+			}
 		}
 		if (hdrlen > 0 && hdrlen < len) {
 			pad = (0u - hdrlen) & 3u;
@@ -1154,7 +1154,6 @@ int inic_wifi53_set_channel(int channel)
 	r53_rfcsr_write(1, 0x3f);
 	r53_freq_cal_mode1((inic_u8)(r53_eeprom_read16(E53_W_FREQ) & 0xff));
 
-	r53_bbp_write(105, 0x1c);
 	r53_rfcsr_read(30);
 	r53_rfcsr_write(30, 0x10);
 	r53_rfcsr_read(30);
@@ -1165,7 +1164,7 @@ int inic_wifi53_set_channel(int channel)
 	r53_bbp_write(62, (inic_u8)(0x37u - lna_gain));
 	r53_bbp_write(63, (inic_u8)(0x37u - lna_gain));
 	r53_bbp_write(64, (inic_u8)(0x37u - lna_gain));
-	r53_bbp_write(86, 0x38);
+	r53_bbp_write(86, 0x00); /* mainline config_channel: 0 for RT5392 */
 	r53_bbp_write(75, 0x46);
 	r53_bbp_read(0x1b);
 	r53_bbp_write(0x1b, 0x00);
@@ -1216,13 +1215,13 @@ int inic_wifi53_set_channel(int channel)
 	 */
 	{
 		static const struct { inic_u8 reg; inic_u8 val; } bbp_fix[] = {
-			{ 4, 0x50 }, { 12, 0x07 }, { 13, 0x88 }, { 15, 0xf1 },
+			{ 12, 0x07 }, { 13, 0x88 }, { 15, 0xf1 },
 			{ 32, 0x0b }, { 33, 0x02 }, { 34, 0x2d }, { 35, 0x00 },
 			{ 36, 0x1c }, { 38, 0x04 }, { 39, 0x00 }, { 40, 0x70 },
 			{ 41, 0x0f }, { 42, 0x04 }, { 43, 0x01 }, { 44, 0xcf },
 			{ 45, 0xb0 }, { 48, 0x40 }, { 50, 0x33 }, { 51, 0x00 },
-			{ 53, 0x92 }, { 57, 0x00 }, { 69, 0x0d }, { 70, 0x06 },
-			{ 73, 0x10 }, { 107, 0x00 }, { 108, 0x00 },
+			{ 53, 0x92 }, { 57, 0x00 },
+			{ 107, 0x00 }, { 108, 0x00 },
 			{ 133, 0xbe }, { 247, 0x61 },
 		};
 		unsigned int j;

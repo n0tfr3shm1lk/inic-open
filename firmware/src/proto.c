@@ -182,6 +182,16 @@ static int img_handle_end(struct inic_proto *p, inic_u32 seq)
 	return img_send_rsp(p, INIC_MSG_IMG_END, status, seq, rsp, 20);
 }
 
+/* Radio number from an AP_* payload word; -1 for auto, -2 for a bad value. */
+static int ap_radio(inic_u32 v)
+{
+	if (v == INIC_AP_RADIO_AUTO)
+		return -1;
+	if (v > 1)
+		return -2;
+	return (int)v;
+}
+
 int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 {
 	/* Statically allocated response payload, no big stack usage. */
@@ -437,19 +447,23 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 		inic_u8 bssid[6];
 		inic_u32 channel, bint, aflags, slen, bint_out = 0;
 		inic_s32 status;
+		int radio = -1;
 
-		if (plen < sizeof(struct inic_ap_start_req) || !p->ap_start)
+		if (plen < 4u + 12u + INIC_AP_MAX_SSID || !p->ap_start)
 			goto err;
 		channel = inic_get_le32(pay + 0);
 		bint = inic_get_le32(pay + 4);
 		aflags = inic_get_le32(pay + 8);
 		slen = inic_get_le32(pay + 12);
+		if (plen >= sizeof(struct inic_ap_start_req))
+			radio = ap_radio(inic_get_le32(pay + 16u +
+						       INIC_AP_MAX_SSID));
 		inic_memset(bssid, 0, sizeof(bssid));
-		if (slen == 0 || slen > INIC_AP_MAX_SSID)
+		if (slen == 0 || slen > INIC_AP_MAX_SSID || radio == -2)
 			status = -2;
 		else
-			status = p->ap_start(channel, bint, aflags, pay + 16,
-					     slen, bssid, &bint_out);
+			status = p->ap_start(radio, channel, bint, aflags,
+					     pay + 16, slen, bssid, &bint_out);
 		inic_memset(&rsp, 0, sizeof(rsp));
 		rsp.status = status;
 		rsp.channel = channel;
@@ -462,17 +476,33 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 				       INIC_F_RSP | (status ? INIC_F_ERR : 0),
 				       seq, payload, sizeof(rsp));
 	}
-	case INIC_MSG_AP_STOP:
-		if (!p->ap_stop || p->ap_stop() != 0)
+	case INIC_MSG_AP_STOP: {
+		int radio = -1;
+
+		if (!p->ap_stop)
+			goto err;
+		if (plen >= 4) {
+			radio = ap_radio(inic_get_le32(pay));
+			if (radio == -2)
+				goto err;
+		}
+		if (p->ap_stop(radio) != 0)
 			goto err;
 		return inic_proto_send(p, type, INIC_F_RSP, seq,
 				       (const void *)0, 0);
+	}
 	case INIC_MSG_AP_STATUS: {
 		inic_u32 n;
+		int radio = -1;
 
 		if (!p->ap_status)
 			goto err;
-		n = p->ap_status(payload, INIC_MAX_PAYLOAD);
+		if (plen >= 4) {
+			radio = ap_radio(inic_get_le32(pay));
+			if (radio == -2)
+				goto err;
+		}
+		n = p->ap_status(radio, payload, INIC_MAX_PAYLOAD);
 		if (!n)
 			goto err;
 		return inic_proto_send(p, type, INIC_F_RSP, seq, payload, n);
@@ -480,10 +510,14 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 	case INIC_MSG_AP_DATA: {
 		inic_u8 rsp[4];
 		inic_s32 status;
+		int radio;
 
-		if (!p->ap_tx_eth)
+		if (!p->ap_tx_eth || plen < 4)
 			goto err;
-		status = p->ap_tx_eth(pay, plen);
+		radio = ap_radio(inic_get_le32(pay));
+		if (radio == -2)
+			goto err;
+		status = p->ap_tx_eth(radio, pay + 4, plen - 4);
 		inic_put_le32(rsp, (inic_u32)status);
 		return inic_proto_send(p, type,
 				       INIC_F_RSP | (status ? INIC_F_ERR : 0),

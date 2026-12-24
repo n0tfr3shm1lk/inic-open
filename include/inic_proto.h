@@ -219,14 +219,20 @@ struct inic_wifi_channel_rsp {
 /*
  * Access point (open system, legacy 802.11b/g or 802.11a rates).
  *
+ * Two radios can run an AP at the same time: radio 0 is the RT3883 5 GHz
+ * radio, radio 1 is the RT5392L 2.4 GHz radio. Each AP_* request names the
+ * radio; INIC_AP_RADIO_AUTO picks it by channel for AP_START (1..14 -> radio 1)
+ * and uses the AP started last for the other messages.
+ *
  * AP_START   req: struct inic_ap_start_req   rsp: struct inic_ap_start_rsp
- * AP_STOP    req: empty                      rsp: empty (ERR flag on failure)
- * AP_STATUS  req: empty                      rsp: struct inic_ap_status_hdr
+ * AP_STOP    req: u32 radio (empty = all)    rsp: empty (ERR flag on failure)
+ * AP_STATUS  req: u32 radio (empty = auto)   rsp: struct inic_ap_status_hdr
  *                                                 followed by nsta entries of
  *                                                 struct inic_ap_sta_info
- * AP_DATA    req: Ethernet frame to send to the air; rsp: s32 status
- *            (adapter -> host: unsolicited RSP frame, seq 0, payload is the
- *            Ethernet frame received from an associated station)
+ * AP_DATA    req: u32 radio + Ethernet frame to send to the air;
+ *            rsp: s32 status
+ *            (adapter -> host: unsolicited RSP frame, seq 0, payload is
+ *            u32 radio + the Ethernet frame received from a station)
  *
  * Ethernet frames are limited by INIC_MAX_PAYLOAD (1024 bytes), so the
  * effective MTU through AP_DATA is lower than 1500.
@@ -235,6 +241,9 @@ struct inic_wifi_channel_rsp {
 #define INIC_AP_MAX_STA     16u
 #define INIC_AP_F_HIDDEN    0x00000001u /* empty SSID in beacons */
 #define INIC_AP_DATA_MAX    INIC_MAX_PAYLOAD
+#define INIC_AP_RADIO0      0u
+#define INIC_AP_RADIO1      1u
+#define INIC_AP_RADIO_AUTO  0xffffffffu
 
 struct inic_ap_start_req {
 	inic_u32 channel;
@@ -242,6 +251,7 @@ struct inic_ap_start_req {
 	inic_u32 flags;
 	inic_u32 ssid_len;
 	inic_u8  ssid[INIC_AP_MAX_SSID];
+	inic_u32 radio;      /* INIC_AP_RADIO_AUTO selects by channel */
 } __packed;
 
 struct inic_ap_start_rsp {

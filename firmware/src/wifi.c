@@ -1545,6 +1545,13 @@ int inic_wifi_init(void)
 		wifi_init_registers();
 		wifi_init_bbp_3883();
 		wifi_init_rfcsr_3883();
+		/*
+		 * Apply the crystal frequency offset (RF17) at init. The RT5392
+		 * 2.4 GHz radio shares the reference clock with RT3883 and does
+		 * not radiate until RF17 has the EEPROM calibration code.
+		 */
+		if (wifi_eeprom_loaded)
+			wifi_freq_cal_mode1((inic_u8)(wifi_eeprom_read16(EEPROM_W_FREQ) & 0xff));
 
 		/* Enable TX first, then RX, like rt2800_enable_radio. */
 		reg = inic_wifi_reg_read(REG_MAC_SYS_CTRL);
