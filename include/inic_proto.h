@@ -221,8 +221,9 @@ struct inic_wifi_channel_rsp {
 } __packed;
 
 /*
- * Access point (legacy 802.11b/g or 802.11a rates), open or WPA2-PSK
- * with CCMP when AP_START carries a passphrase.
+ * Access point (legacy 802.11b/g or 802.11a rates), open, WPA2-PSK or
+ * WPA3-Personal (SAE, PMF required) with CCMP when AP_START carries a
+ * passphrase; INIC_AP_F_WPA3 selects WPA3.
  *
  * Two radios can run an AP at the same time: radio 0 is the RT3883 5 GHz
  * radio, radio 1 is the RT5392L 2.4 GHz radio. Each AP_* request names the
@@ -246,6 +247,7 @@ struct inic_wifi_channel_rsp {
 #define INIC_AP_MAX_STA     16u
 #define INIC_AP_PASS_MAX    63u /* WPA2 passphrase: 8..63 bytes */
 #define INIC_AP_F_HIDDEN    0x00000001u /* empty SSID in beacons */
+#define INIC_AP_F_WPA3      0x00000002u /* WPA3-Personal (SAE + PMF), needs pass */
 #define INIC_AP_DATA_MAX    INIC_MAX_PAYLOAD
 #define INIC_AP_RADIO0      0u
 #define INIC_AP_RADIO1      1u

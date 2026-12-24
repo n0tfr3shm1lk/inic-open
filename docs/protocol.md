@@ -196,12 +196,12 @@ RT3883 (66/69/70/73/62/63/64), RFCSR 1/6/8/9/11/12/13/30/31/32/34/36/39/44/45
 struct inic_ap_start_req {      /* всі поля little-endian */
     u32 channel;                /* 1..14 (2.4 ГГц) або 36.. (5 ГГц) */
     u32 beacon_int;             /* TU по 1024 мкс; 0 = 100; 20..1000 */
-    u32 flags;                  /* INIC_AP_F_HIDDEN = 1: порожній SSID у beacon */
+    u32 flags;                  /* INIC_AP_F_HIDDEN = 1, INIC_AP_F_WPA3 = 2 */
     u32 ssid_len;               /* 1..32 */
     u8  ssid[32];
     u32 radio;                  /* 0 = radio0, 1 = radio1, 0xffffffff = авто */
     u32 pass_len;               /* 0 = відкрита мережа, інакше 8..63 */
-    u8  pass[64];               /* пароль WPA2-PSK; решта байтів нулі */
+    u8  pass[64];               /* пароль WPA2-PSK/WPA3; решта байтів нулі */
     u32 rekey_sec;              /* період групового rekey, с; 0 = 3600 */
 };
 struct inic_ap_start_rsp { s32 status; u32 channel; u8 bssid[8]; u32 beacon_int; };
@@ -232,8 +232,10 @@ struct inic_ap_sta_info { u8 mac[6]; u16 aid; u32 state; u32 rx_frames; u32 tx_f
 останньою. Щоб керувати радіо явно, `inicctl` приймає аргумент `radio0` або
 `radio1`. `AP_START` з 52-байтовим запитом (без полів `pass_len`/`pass`)
 досі відкриває відкриту мережу, а з 120-байтовим запитом і `pass_len` 8..63 —
-мережу WPA2-PSK (CCMP). Необов'язкове поле `rekey_sec` (124-байтовий запит)
-задає період групового rekey у секундах (0 = 3600, максимум 86400).
+мережу WPA2-PSK (CCMP). Прапорець `INIC_AP_F_WPA3` (`wpa3` у `inicctl`)
+перемикає AP на WPA3-Personal (SAE + обов'язковий PMF, CCMP); пароль тоді
+обов'язковий. Необов'язкове поле `rekey_sec` (124-байтовий запит) задає
+період групового rekey у секундах (0 = 3600, максимум 86400).
 
 Порядок запуску: `EEPROM` (MAC) -> `WIFI_INIT` -> `AP_START`. `AP_START` сам
 викликає вибір каналу. Поки AP запущена, прошивка сама вичитує кільце RX, тож
@@ -245,6 +247,7 @@ inicctl ap-start 6 mynet            # 2.4 ГГц (radio1), SSID "mynet"
 inicctl ap-start 36 mynet hidden 200  # 5 ГГц (radio0), прихований SSID, 200 TU
 inicctl ap-start 6 mynet pass secret123  # WPA2-PSK/CCMP, пароль 8..63 байти
 inicctl ap-start 6 mynet pass secret123 rekey 300  # груповий rekey кожні 300 с
+inicctl ap-start 36 mynet wpa3 pass secret123 radio0 rekey 300  # WPA3-Personal (SAE)
 inicctl ap-status                   # AP, яку запустили останньою
 inicctl ap-status radio0            # явно 5 ГГц
 inicctl ap-data radio1 <hex_eth_frame>  # Ethernet-кадр у повітря через 2.4 ГГц
@@ -292,14 +295,29 @@ inicctl ap-stop                     # зупинити обидві AP
   EasyBox (OpenWrt 25.12, RT5392L, канал 6) з ноутбуком Intel 7265:
   handshake завершився (`wpa`=1, `eapol_tx`=2, `eapol_rx`=2), станція
   отримала 192.168.4.10/24 через DHCP, ping на 192.168.4.1 — 10/10.
+- WPA3-Personal (SAE + PMF): beacon/probe/assoc несуть RSN IE з AKM SAE
+  (00-0f-ac:8) і MFPC+MFPR; open-автентифікація заборонена. AP приймає
+  SAE commit (група 19) і відповідає своїм commit, повторний commit з тими
+  самими полями отримує ту саму відповідь; після SAE confirm AP обчислює
+  KCK/PMK (SHA-256 KDF), перевіряє confirm і надсилає свій. Після асоціації
+  йде 4-way handshake з EAPOL-Key descriptor version 0 (AKM-defined) і MIC
+  AES-128-CMAC (16 байт), PTK — з SAE PMK через SHA-256 PRF; message 3
+  несе RSN IE, GTK KDE і IGTK KDE (key id 4), дані — CCMP. PMF захищає
+  management-кадри лише через IGTK у handshake; окремого BIP немає.
+  Перевірено на EasyBox (radio0, канал 36, `rekey 10`) з ноутбуком Intel
+  7265 і wpa_supplicant 2.10 (NetworkManager): SAE, 4-way handshake,
+  DHCP 192.168.4.10/24, ping на 192.168.4.1 — 10/10, group rekey кожні
+  10 с з новим IGTK без розриву з'єднання.
 - Груповий rekey (`rekey_sec`, за замовчуванням 3600 с): `inic_ap_tick`
   генерує новий GTK, перемикає key id 1<->2, скидає `gtk_tx_pn` і
   збільшує `gtk_replay` (починається вище за pairwise replay counter, бо
   wpa_supplicant відкидає старіші group-повідомлення). Кожній готовій
-  станції йде group message 1 (key_info 0x1382, GTK KDE у wrapped Key
-  Data, без RSN IE) з повторами через 1 с (до 5 разів); group message 2
-  (key_info 0x0302, MIC) перевіряється за replay і MIC і знімає очікування.
-  `rekey` у `inicctl ap-start`. На EasyBox (RT5392L, rekey 10 с) кожні 10 с
+  станції йде group message 1 (key_info 0x1382 для WPA2 або 0x1380 для
+  WPA3, GTK KDE та IGTK KDE для WPA3 у wrapped Key Data, без RSN IE) з
+  повторами через 1 с (до 5 разів); group message 2 (key_info 0x0302 для
+  WPA2 або 0x0300 для WPA3, MIC) перевіряється за replay і MIC і знімає
+  очікування. У WPA3 rekey також генерує новий IGTK і перемикає його key
+  id 4<->5. `rekey` у `inicctl ap-start`. На EasyBox (RT5392L, rekey 10 с) кожні 10 с
   `eapol_tx` і `eapol_rx` зростали на 1, ping 10/10 до і після rekey, з
   power save вимкненим і увімкненим (`dropped`=0). EAPOL-кадри для
   станції в PS теж ставляться в її PS-чергу (з TIM), а не шлються напряму,
@@ -314,9 +332,11 @@ inicctl ap-stop                     # зупинити обидві AP
 
 ### Обмеження
 
-- WPA2-PSK/CCMP; WEP, TKIP, WPA, WPA3, PMF, 802.1X/EAP і MFP не
-  підтримуються. PMK рахується при `AP_START` (4096 ітерацій PBKDF2).
-  Пул ентропії програмний (див. вище), не CSPRNG.
+- WPA2-PSK/CCMP і WPA3-Personal (SAE, група 19 P-256, лише
+  hunting-and-pecking, PMF обов'язковий, CCMP). WPA3 H2E/RSNXE, BIP,
+  SA Query, WEP, TKIP, WPA, 802.1X/EAP не підтримуються. Для WPA2 PMK
+  рахується при `AP_START` (4096 ітерацій PBKDF2). Пул ентропії
+  програмний (див. вище), не CSPRNG.
 - Лише legacy-швидкості (802.11b/g/a), без HT/VHT. Немає адаптації швидкості:
   unicast іде на OFDM 12 Мбіт/с (або CCK 11 Мбіт/с для станцій без OFDM), а
   broadcast на найнижчій обов'язковій.

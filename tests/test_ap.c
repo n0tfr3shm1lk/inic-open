@@ -740,6 +740,244 @@ static void test_wpa(void)
 	}
 }
 
+static const unsigned char RSN_SAE_IE[] = {
+	48, 20,
+	0x01, 0x00,
+	0x00, 0x0f, 0xac, 0x04,
+	0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+	0x01, 0x00, 0x00, 0x0f, 0xac, 0x08,
+	0xc0, 0x00
+};
+
+static void send_auth_sae_body(const unsigned char *sa, unsigned int seq,
+			       unsigned int status, const unsigned char *body,
+			       unsigned int blen)
+{
+	unsigned char f[160];
+	unsigned int n = mk_mgmt(f, 11, AP_MAC, sa, AP_MAC);
+
+	f[n++] = 3; f[n++] = 0;
+	f[n++] = (unsigned char)seq; f[n++] = (unsigned char)(seq >> 8);
+	f[n++] = (unsigned char)status;
+	f[n++] = (unsigned char)(status >> 8);
+	memcpy(f + n, body, blen);
+	n += blen;
+	inic_ap_rx(&ap, f, n);
+}
+
+static void send_assoc_wpa3(const unsigned char *sa)
+{
+	unsigned char f[160];
+	unsigned int n = mk_mgmt(f, 0, AP_MAC, sa, AP_MAC);
+
+	f[n++] = 0x11; /* capability: ESS | Privacy */
+	f[n++] = 0x00;
+	f[n++] = 10;
+	f[n++] = 0;
+	n += put_ie(f + n, 0, "wpattest3", 9);
+	n += put_ie(f + n, 1, RATES_OK, sizeof(RATES_OK));
+	memcpy(f + n, RSN_SAE_IE, sizeof(RSN_SAE_IE));
+	n += sizeof(RSN_SAE_IE);
+	inic_ap_rx(&ap, f, n);
+}
+
+static void test_wpa3(void)
+{
+	struct inic_sae st;
+	unsigned char rnd[96], body[128], conf[32], f[256];
+	unsigned char snonce[32], pmk[32], data[76], ptk[48], kck[16], kek[16], tk[16];
+	unsigned char eapol[256], hash[20], mic[16], kd[160], kdplain[160];
+	unsigned char dec[128], cipher[256], pn[6], *a, *b, *n1, *n2, *t;
+	unsigned char st_body[34], ap_commit[98];
+	unsigned int i, bi = 0, len, kdlen, dlen;
+
+	reset_fake();
+	inic_ap_init(&ap, &ops, AP_MAC);
+	/* WPA3 without a passphrase is rejected. */
+	CHECK(inic_ap_start(&ap, 6, 0, INIC_AP_F_WPA3, (const inic_u8 *)"x", 1,
+			    &bi) == -2);
+	CHECK(inic_ap_set_pass(&ap, (const inic_u8 *)"testpass1", 9) == 0);
+	CHECK(inic_ap_start(&ap, 6, 0, INIC_AP_F_WPA3,
+			    (const inic_u8 *)"wpattest3", 9, &bi) == 0);
+
+	/* Beacon carries the SAE AKM and MFPC+MFPR. */
+	{
+		unsigned char l = 0;
+		const unsigned char *ie = find_ie(beacon + 36, beacon_len - 36, 48, &l);
+
+		CHECK(ie && l == 20 && ie[17] == 0x08 &&
+		      ie[18] == 0xc0 && ie[19] == 0x00);
+	}
+
+	/* Open-system authentication is refused on WPA3. */
+	ntx = 0;
+	send_auth(STA_A, 0, 1);
+	CHECK(ntx == 1 && txq[0].f[0] == 0xb0 &&
+	      le16(txq[0].f + 24 + 4) == 13);
+
+	/* Station SAE commit with a fixed rnd; AP answers with its commit. */
+	memset(rnd, 0x33, 32);
+	memset(rnd + 32, 0x44, 32);
+	memset(rnd + 64, 0, 32);
+	CHECK(inic_sae_start(&st, STA_A, AP_MAC,
+			     (const unsigned char *)"testpass1", 9,
+			     rnd, sizeof(rnd)) == 0);
+	body[0] = 19; body[1] = 0;
+	memcpy(body + 2, st.own_scalar, 32);
+	memcpy(body + 34, st.own_x, 32);
+	memcpy(body + 66, st.own_y, 32);
+	ntx = 0;
+	send_auth_sae_body(STA_A, 1, 0, body, 98);
+	CHECK(ntx == 1 && txq[0].len == 24 + 6 + 98);
+	CHECK(txq[0].f[0] == 0xb0 && le16(txq[0].f + 24) == 3 &&
+	      le16(txq[0].f + 26) == 1 && le16(txq[0].f + 28) == 0 &&
+	      le16(txq[0].f + 30) == 19);
+	memcpy(ap_commit, txq[0].f + 32, 98);
+	CHECK(inic_sae_derive(&st, txq[0].f + 32, txq[0].f + 64,
+			     txq[0].f + 96) == 0);
+	CHECK(ap.sta[0].sae_derived == 0);
+
+	/* A retransmitted commit gets the same AP commit. */
+	ntx = 0;
+	send_auth_sae_body(STA_A, 1, 0, body, 98);
+	CHECK(ntx == 1 && txq[0].len == 24 + 6 + 98 &&
+	      memcmp(txq[0].f + 32, ap_commit, 98) == 0);
+
+	/* Station confirm; AP derives keys, verifies it and sends its confirm. */
+	inic_sae_confirm(&st, conf);
+	st_body[0] = (unsigned char)st.send_confirm;
+	st_body[1] = (unsigned char)(st.send_confirm >> 8);
+	memcpy(st_body + 2, conf, 32);
+	ntx = 0;
+	send_auth_sae_body(STA_A, 2, 0, st_body, 34);
+	CHECK(ntx == 1 && txq[0].len == 24 + 6 + 34 &&
+	      le16(txq[0].f + 26) == 2 && le16(txq[0].f + 28) == 0 &&
+	      le16(txq[0].f + 30) == 1);
+	CHECK(ap.sta[0].sae_done == 1 && ap.sta[0].sae_derived == 1);
+	CHECK(memcmp(st.pmk, ap.sta[0].sae.pmk, 32) == 0);
+
+	/* Association with the WPA3 RSN IE starts the 4-way handshake. */
+	ntx = 0;
+	send_assoc_wpa3(STA_A);
+	CHECK(ntx == 2);
+	CHECK(txq[0].f[0] == 0x10 && le16(txq[0].f + 26) == 0);
+	CHECK(be16(txq[1].f + 32 + 5) == 0x0088); /* key descriptor v0 (AKM-defined) */
+	CHECK(ap.sta[0].wpa_state == INIC_AP_WPA_WAIT_M2);
+
+	/* Station side PTK uses the SAE PMK with the SHA-256 KDF. */
+	for (i = 0; i < 32; i++)
+		snonce[i] = (unsigned char)(0x40 + i);
+	a = (unsigned char *)AP_MAC; b = (unsigned char *)STA_A;
+	n1 = ap.sta[0].anonce; n2 = snonce;
+	if (memcmp(a, b, 6) > 0) { t = a; a = b; b = t; }
+	if (memcmp(n1, n2, 32) > 0) { t = n1; n1 = n2; n2 = t; }
+	memcpy(data, a, 6);
+	memcpy(data + 6, b, 6);
+	memcpy(data + 12, n1, 32);
+	memcpy(data + 44, n2, 32);
+	memcpy(pmk, st.pmk, 32);
+	inic_sha256_prf(pmk, 32, "Pairwise key expansion", data, 76, ptk, 48);
+	memcpy(kck, ptk, 16);
+	memcpy(kek, ptk + 16, 16);
+	memcpy(tk, ptk + 32, 16);
+
+	/* Message 2 with AES-CMAC MIC (key descriptor v0, AKM-defined). */
+	memset(eapol, 0, sizeof(eapol));
+	eapol[0] = 2; eapol[1] = 3;
+	put_be16(eapol + 2, 95 + sizeof(RSN_SAE_IE));
+	eapol[4] = 2;
+	put_be16(eapol + 5, 0x0108);
+	memcpy(eapol + 9, txq[1].f + 32 + 9, 8);
+	memcpy(eapol + 17, snonce, 32);
+	put_be16(eapol + 97, sizeof(RSN_SAE_IE));
+	memcpy(eapol + 99, RSN_SAE_IE, sizeof(RSN_SAE_IE));
+	len = 99 + sizeof(RSN_SAE_IE);
+	inic_aes_cmac(kck, eapol, len, mic);
+	memcpy(eapol + 81, mic, 16);
+	ntx = 0;
+	send_eapol_data(STA_A, eapol, len);
+	CHECK(ntx == 1);
+	CHECK(txq[0].f[0] == 0x08 && (txq[0].f[1] & 0x02));
+	CHECK(be16(txq[0].f + 32 + 5) == 0x13c8);
+	CHECK(ap.sta[0].wpa_state == INIC_AP_WPA_WAIT_M4);
+
+	/* Message 3 key data: RSN IE, GTK KDE, IGTK KDE (key id 4). */
+	kdlen = be16(txq[0].f + 32 + 97);
+	CHECK(kdlen == 88); /* 22 RSN + 24 GTK + 30 IGTK = 76 -> 80 + 8 */
+	memcpy(kd, txq[0].f + 32 + 99, kdlen);
+	CHECK(inic_aes_unwrap(kek, kd, kdlen, kdplain) == 0);
+	CHECK(kdplain[0] == 48 && kdplain[1] == 20);
+	CHECK(kdplain[22] == 0xdd && kdplain[23] == 22 && kdplain[27] == 0x01);
+	CHECK(memcmp(kdplain + 30, ap.gtk, 16) == 0);
+	CHECK(kdplain[46] == 0xdd && kdplain[47] == 28);
+	CHECK(kdplain[48] == 0x00 && kdplain[49] == 0x0f &&
+	      kdplain[50] == 0xac && kdplain[51] == 0x09);
+	CHECK(kdplain[52] == 4 && kdplain[53] == 0);
+	CHECK(memcmp(kdplain + 60, ap.igtk, 16) == 0);
+	CHECK(kdplain[76] == 0xdd && kdplain[77] == 0 && kdplain[79] == 0);
+
+	/* Message 4 with AES-CMAC MIC completes the handshake. */
+	memset(eapol, 0, sizeof(eapol));
+	eapol[0] = 2; eapol[1] = 3;
+	put_be16(eapol + 2, 95);
+	eapol[4] = 2;
+	put_be16(eapol + 5, 0x0308);
+	memcpy(eapol + 9, txq[0].f + 32 + 9, 8);
+	len = 99;
+	inic_aes_cmac(kck, eapol, len, mic);
+	memcpy(eapol + 81, mic, 16);
+	send_eapol_data(STA_A, eapol, len);
+	CHECK(ap.sta[0].wpa_state == INIC_AP_WPA_READY);
+
+	/* Unicast from the AP is CCMP protected with the SAE PTK. */
+	ntx = 0;
+	memcpy(f, STA_A, 6);
+	memcpy(f + 6, STA_B, 6);
+	f[12] = 0x08; f[13] = 0x00;
+	memset(f + 14, 0x55, 16);
+	CHECK(inic_ap_tx_eth(&ap, f, 30) == 0 && ntx == 1);
+	pn[5] = txq[0].f[24]; pn[4] = txq[0].f[25];
+	pn[3] = txq[0].f[28]; pn[2] = txq[0].f[29];
+	pn[1] = txq[0].f[30]; pn[0] = txq[0].f[31];
+	memcpy(cipher, txq[0].f + 32, txq[0].len - 32);
+	CHECK(inic_ccmp_decrypt(tk, pn, txq[0].f, 24, 0, cipher,
+				txq[0].len - 32, dec, &dlen) == 0);
+	CHECK(dlen == 8 + 16 && dec[8] == 0x55);
+
+	/* Group rekey uses v0 AES-CMAC MIC and carries GTK + IGTK KDEs. */
+	{
+		unsigned char oldkeyid = ap.igtk_keyid;
+
+		CHECK(inic_ap_set_rekey(&ap, 2) == 0);
+		ntx = 0;
+		inic_ap_tick(&ap, 2000001);
+		CHECK(ntx == 1);
+		CHECK(ap.igtk_keyid != oldkeyid);
+		CHECK(be16(txq[0].f + 32 + 5) == 0x1380);
+		kdlen = be16(txq[0].f + 32 + 97);
+		CHECK(kdlen == 64); /* 24 GTK + 30 IGTK = 54 -> 56 + 8 */
+		memcpy(kd, txq[0].f + 32 + 99, kdlen);
+		CHECK(inic_aes_unwrap(kek, kd, kdlen, kdplain) == 0);
+		CHECK(kdplain[0] == 0xdd && kdplain[1] == 22);
+		CHECK(kdplain[24] == 0xdd && kdplain[25] == 28);
+		CHECK((kdplain[30] & 0x0f) == ap.igtk_keyid);
+		CHECK(memcmp(kdplain + 38, ap.igtk, 16) == 0);
+
+		memset(eapol, 0, sizeof(eapol));
+		eapol[0] = 2; eapol[1] = 3;
+		put_be16(eapol + 2, 95);
+		eapol[4] = 2;
+		put_be16(eapol + 5, 0x0300);
+		memcpy(eapol + 9, txq[0].f + 32 + 9, 8);
+		len = 99;
+		inic_aes_cmac(kck, eapol, len, mic);
+		memcpy(eapol + 81, mic, 16);
+		send_eapol_data(STA_A, eapol, len);
+		CHECK(ap.sta[0].gtk_wait == 0);
+	}
+	(void)hash;
+}
+
 /* ---- tests ------------------------------------------------------------- */
 
 static void test_beacon_24(void)
@@ -1359,6 +1597,7 @@ int main(void)
 	test_dhcp_server();
 	test_gateway_arp_icmp();
 	test_wpa();
+	test_wpa3();
 	test_power_save();
 	test_dtim_group();
 	test_timeout();

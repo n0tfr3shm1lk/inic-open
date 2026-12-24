@@ -22,6 +22,40 @@ void inic_sha1_prf(const inic_u8 *key, inic_u32 keylen, const char *label,
 		   const inic_u8 *data, inic_u32 datalen,
 		   inic_u8 *out, inic_u32 outlen);
 
+void inic_sha256(const inic_u8 *data, inic_u32 len, inic_u8 out[32]);
+void inic_hmac_sha256(const inic_u8 *key, inic_u32 keylen,
+		      const inic_u8 *data, inic_u32 len, inic_u8 out[32]);
+/* IEEE 802.11 SHA-256 KDF (sha256_prf_bits), outlen in bytes. */
+void inic_sha256_prf(const inic_u8 *key, inic_u32 keylen, const char *label,
+		     const inic_u8 *data, inic_u32 datalen,
+		     inic_u8 *out, inic_u32 outlen);
+
+/*
+ * SAE (WPA3-Personal): group 19 (P-256), hunting-and-pecking.
+ * The AP stores one state per station. rnd supplies random bytes for the
+ * private scalar and mask (at least 64 bytes are consumed in practice).
+ */
+struct inic_sae {
+	inic_u8 pwe_x[32], pwe_y[32];
+	inic_u8 own_scalar[32];
+	inic_u8 own_x[32], own_y[32];
+	inic_u8 rand[32];
+	inic_u8 peer_scalar[32];
+	inic_u8 peer_x[32], peer_y[32];
+	inic_u8 kck[32];
+	inic_u8 pmk[32];
+	inic_u16 send_confirm;
+};
+
+int inic_sae_start(struct inic_sae *sae, const inic_u8 *addr1,
+		   const inic_u8 *addr2, const inic_u8 *pass, inic_u32 passlen,
+		   const inic_u8 *rnd, inic_u32 rndlen);
+int inic_sae_derive(struct inic_sae *sae, const inic_u8 *peer_scalar,
+		    const inic_u8 *peer_x, const inic_u8 *peer_y);
+void inic_sae_confirm(const struct inic_sae *sae, inic_u8 out[32]);
+int inic_sae_check_confirm(const struct inic_sae *sae, const inic_u8 *p,
+			   inic_u32 len);
+
 struct inic_aes {
 	inic_u8 rk[176];
 };
@@ -32,6 +66,9 @@ void inic_aes128_encrypt(const struct inic_aes *a, const inic_u8 in[16],
 			 inic_u8 out[16]);
 void inic_aes128_decrypt(const struct inic_aes *a, const inic_u8 in[16],
 			 inic_u8 out[16]);
+/* AES-128-CMAC (RFC 4493); len is arbitrary, out is 16 bytes. */
+void inic_aes_cmac(const inic_u8 key[16], const inic_u8 *data, inic_u32 len,
+		   inic_u8 out[16]);
 
 /* RFC 3394 key unwrap; inlen is the wrapped length (multiple of 8). */
 int inic_aes_unwrap(const inic_u8 kek[16], const inic_u8 *in, inic_u32 inlen,

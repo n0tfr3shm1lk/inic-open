@@ -565,6 +565,7 @@ int main(void)
 	/* Optional WPA2 passphrase extension reaches the hook. */
 	memset(req2, 0, sizeof(struct inic_ap_start_req));
 	inic_put_le32(req2 + 0, 6);
+	inic_put_le32(req2 + 8, INIC_AP_F_WPA3);
 	inic_put_le32(req2 + 12, 6);
 	memcpy(req2 + 16, "mynet!", 6);
 	inic_put_le32(req2 + 48, INIC_AP_RADIO1);
@@ -577,6 +578,7 @@ int main(void)
 		       sizeof(struct inic_ap_start_req));
 	if (inic_proto_handle(&proto, req, len) != 0 ||
 	    inic_get_le32(last_tx + 20) != 0 || fake_ap_radio != 1 ||
+	    fake_ap_flags != INIC_AP_F_WPA3 ||
 	    fake_ap_pass_len != 9 || fake_ap_rekey != 30 ||
 	    memcmp(fake_ap_pass, "secret123", 9) != 0)
 		return 58;

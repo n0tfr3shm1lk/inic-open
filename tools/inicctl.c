@@ -580,7 +580,7 @@ int main(int argc, char **argv)
 
 		if (argc < 4) {
 			fprintf(stderr,
-				"usage: %s ap-start <channel> <ssid> [hidden] [beacon_tu] [radio0|radio1] [pass <passphrase>] [rekey <sec>]\n",
+				"usage: %s ap-start <channel> <ssid> [hidden] [wpa3] [beacon_tu] [radio0|radio1] [pass <passphrase>] [rekey <sec>]\n",
 				argv[0]);
 			close(fd);
 			return 2;
@@ -598,6 +598,10 @@ int main(int argc, char **argv)
 
 			if (strcmp(argv[i], "hidden") == 0) {
 				flags |= INIC_AP_F_HIDDEN;
+				continue;
+			}
+			if (strcmp(argv[i], "wpa3") == 0) {
+				flags |= INIC_AP_F_WPA3;
 				continue;
 			}
 			if (strcmp(argv[i], "pass") == 0) {

@@ -3,6 +3,7 @@
 #define INIC_FW_AP_H
 
 #include "inic_proto.h"
+#include "crypto.h"
 
 /*
  * Minimal IEEE 802.11 access point for the open iNIC firmware.
@@ -13,9 +14,10 @@
  * responses, hardware beacons, data bridging between 802.11 and Ethernet,
  * power-save buffering (TIM + PS-Poll), DTIM buffering of group traffic,
  * station inactivity timeouts and a minimal DHCPv4 server for stations
- * (192.168.4.1/24, leases 192.168.4.10..17) and WPA2-PSK with CCMP
- * (4-way handshake, group key, software AES/CCMP in crypto.c).
- * Not supported: WEP/TKIP/WPA, WPA3, HT/VHT.
+ * (192.168.4.1/24, leases 192.168.4.10..17), WPA2-PSK with CCMP and
+ * WPA3-Personal (SAE group 19, PMF required, IGTK KDE) with CCMP
+ * (4-way handshake, group key, software AES/CCMP/CMAC in crypto.c).
+ * Not supported: WEP/TKIP/WPA, 802.11w BIP/SA Query, HT/VHT.
  */
 
 #define INIC_AP_TX_RATE_CCK_1M   0u /* inic_wifi_tx rate codes */
@@ -76,6 +78,10 @@ struct inic_ap_sta {
 	inic_u8  gtk_wait;    /* waiting for group message 2 */
 	inic_u8  gtk_retries;
 	inic_u32 gtk_retry_us;
+	/* WPA3-Personal (SAE) state (used only when ap->wpa3 is set). */
+	struct inic_sae sae;
+	inic_u8  sae_done;
+	inic_u8  sae_derived;
 	struct inic_ap_ps_frame ps[INIC_AP_PS_DEPTH];
 };
 
@@ -103,11 +109,14 @@ struct inic_ap {
 	inic_u8  band5;
 	inic_u8  hidden;
 	inic_u8  wpa;      /* 1 if a passphrase was configured */
+	inic_u8  wpa3;     /* 1 for WPA3-Personal (SAE + PMF) */
 	inic_u8  pass_len;
 	inic_u8  pass[64];
 	inic_u8  pmk[32];
 	inic_u8  gtk[16];
 	inic_u8  gtk_keyid;
+	inic_u8  igtk[16]; /* WPA3 management frame protection key */
+	inic_u8  igtk_keyid;
 	inic_u8  gtk_tx_pn[6];
 	inic_u8  gtk_replay[8];
 	inic_u32 rekey_interval_us; /* group key rekey period */

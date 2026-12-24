@@ -43,7 +43,7 @@ $(BUILD_DIR)/%.o: src/%.c | $(BUILD_DIR)
 
 # The crypto code is hot during the 4096-iteration PBKDF2 on a cache-less CPU.
 $(BUILD_DIR)/crypto.o: src/crypto.c | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -O2 -c $< -o $@
+	$(CC) $(CFLAGS) -O3 -funroll-loops -c $< -o $@
 
 $(BUILD_DIR)/eth.o: arch/mips/eth.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@

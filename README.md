@@ -31,9 +31,10 @@ EasyBox 904 xDSL) і нового драйвера для неї.
 - мінімальна 802.11 точка доступу (`firmware/src/ap.c`): beacon, probe,
   open-автентифікація, асоціація, міст 802.11 <-> Ethernet, power-save
   буферизація (TIM, відповідь на PS-Poll), DTIM-буферизація group-трафіку,
-  таймаути неактивних станцій, WPA2-PSK/CCMP (4-way handshake, GTK,
-  груповий rekey за таймером, пул ентропії для ANonce/GTK,
-  софтове шифрування в `crypto.c`), повідомлення
+  таймаути неактивних станцій, WPA2-PSK/CCMP і WPA3-Personal (SAE група
+  19, обов'язковий PMF, EAPOL-Key v0 з AES-CMAC, IGTK KDE; 4-way
+  handshake, GTK, груповий rekey за таймером, пул ентропії для
+  ANonce/GTK, софтове шифрування в `crypto.c`), повідомлення
   `AP_START`/`AP_STOP`/`AP_STATUS`/`AP_DATA`, команди `inicctl ap-*` і
   DHCP/ARP/ICMP для шлюзу 192.168.4.1.
   Дивіться `docs/protocol.md`, розділ «Точка доступу». HT поки що немає.
@@ -41,6 +42,9 @@ EasyBox 904 xDSL) і нового драйвера для неї.
   і на 2.4 ГГц на OpenWrt 25.12 з нашим драйвером: WPA2-PSK/CCMP з
   ноутбуком (Intel 7265) — handshake, DHCP 192.168.4.10, ping 10/10;
   груповий rekey (rekey 10 с) і power save — ping 10/10 до і після rekey.
+  WPA3-Personal (SAE + PMF, `wpa3` у `inicctl ap-start`) на 5 ГГц
+  (канал 36, `rekey 10`) з тим самим ноутбуком — SAE, 4-way, DHCP
+  192.168.4.10, ping 10/10, rekey з новим IGTK кожні 10 с.
 - мінімальний 802.11 клієнт (STA) (`firmware/src/sta.c`): Open System
   auth, асоціація, дані ToDS/FromDS, відкрита мережа або WPA2-PSK (CCMP) з
   софтовим handshake і шифруванням (`firmware/src/crypto.c`); повідомлення

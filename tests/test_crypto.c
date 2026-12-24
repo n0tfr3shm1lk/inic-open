@@ -146,6 +146,123 @@ int main(void)
 			return 14;
 	}
 
+	/* AES-128-CMAC (RFC 4493 examples). */
+	{
+		static const unsigned char cmac_in[64] = {
+			0x6b,0xc1,0xbe,0xe2,0x2e,0x40,0x9f,0x96,
+			0xe9,0x3d,0x7e,0x11,0x73,0x93,0x17,0x2a,
+			0xae,0x2d,0x8a,0x57,0x1e,0x03,0xac,0x9c,
+			0x9e,0xb7,0x6f,0xac,0x45,0xaf,0x8e,0x51,
+			0x30,0xc8,0x1c,0x46,0xa3,0x5c,0xe4,0x11,
+			0xe5,0xfb,0xc1,0x19,0x1a,0x0a,0x52,0xef,
+			0xf6,0x9f,0x24,0x45,0xdf,0x4f,0x9b,0x17,
+			0xad,0x2b,0x41,0x7b,0xe6,0x6c,0x37,0x10
+		};
+
+		puthex(in, "2b7e151628aed2a6abf7158809cf4f3c");
+		inic_aes_cmac(in, cmac_in, 0, out);
+		if (!hexeq(out, "bb1d6929e95937287fa37d129b756746", 16))
+			return 50;
+		inic_aes_cmac(in, cmac_in, 16, out);
+		if (!hexeq(out, "070a16b46b4d4144f79bdd9dd04a287c", 16))
+			return 51;
+		inic_aes_cmac(in, cmac_in, 40, out);
+		if (!hexeq(out, "dfa66747de9ae63030ca32611497c827", 16))
+			return 52;
+		inic_aes_cmac(in, cmac_in, 64, out);
+		if (!hexeq(out, "51f0bebf7e3b9d92fc49741779363cfe", 16))
+			return 53;
+	}
+
+	/* SHA-256 and HMAC-SHA256 (FIPS 180-4, RFC 4231 case 2). */
+	inic_sha256((const unsigned char *)"abc", 3, out);
+	if (!hexeq(out, "ba7816bf8f01cfea414140de5dae2223"
+			"b00361a396177a9cb410ff61f20015ad", 32))
+		return 15;
+	inic_hmac_sha256((const unsigned char *)"Jefe", 4,
+			 (const unsigned char *)"what do ya want for nothing?",
+			 28, out);
+	if (!hexeq(out, "5bdcc146bf60754e6a042426089575c7"
+			"5a003f089d2739839dec58b964ec3843", 32))
+		return 16;
+
+	/* SHA-256 KDF and SAE group 19 against a Python reference. */
+	{
+		struct inic_sae sae;
+		unsigned char rnd[96], psc[32], px[32], py[32];
+		unsigned char conf[32], sc_conf[34];
+
+		memset(rnd, 0x11, 32);
+		memset(rnd + 32, 0x22, 32);
+		memset(rnd + 64, 0, 32);
+		if (inic_sae_start(&sae, (const unsigned char *)"\x02\xaa\xaa\xaa\xaa\x01",
+				   (const unsigned char *)"\x00\x11\x22\x33\x44\x55",
+				   (const unsigned char *)"testpass1", 9,
+				   rnd, sizeof(rnd)) != 0)
+			return 17;
+		if (!hexeq(sae.pwe_x, "6de64e2fea2026ded6a48a43f18d735b"
+				    "77f21a75b77ae8d73f479a7309c7f517", 32))
+			return 18;
+		if (!hexeq(sae.pwe_y, "e93384b3135897782846ba036589fa62"
+				    "e8cd7537f560e48183556e987322a5e3", 32))
+			return 19;
+		if (!hexeq(sae.own_scalar, "33333333333333333333333333333333"
+				       "33333333333333333333333333333333", 32))
+			return 20;
+		if (!hexeq(sae.own_x, "46699a311dfd218495a46801260bfd0a"
+				 "04271e093c5ffa2eb70bec8d1d29dc76", 32))
+			return 21;
+		if (!hexeq(sae.own_y, "52ea9a98493c1f650532789181c13928"
+				 "b7bda242fcad1e5657128aa6b03da8ea", 32))
+			return 22;
+		puthex(psc, "77777777777777777777777777777777"
+			    "77777777777777777777777777777777");
+		puthex(px, "b3fe397e37ac3a90cadfb089b4eabd3b"
+			   "7873da505525c78c54032d2c97fcc625");
+		puthex(py, "b813cbc786ccec6cd28002800dc21160"
+			   "684dbe04323dc953aa7e4b39e776f0e6");
+		if (inic_sae_derive(&sae, psc, px, py) != 0)
+			return 23;
+		if (!hexeq(sae.kck, "00c67c82afc41e59408f88e827c6ffd2"
+				  "905434e9de8ba08bf5b7a69e1f43a599", 32))
+			return 24;
+		if (!hexeq(sae.pmk, "7963b767f8bdef2d7a55151f96c587b2"
+				  "15d9277cd8e439c8e14a3f87b72d5924", 32))
+			return 25;
+		inic_sae_confirm(&sae, conf);
+		if (!hexeq(conf, "96288a58a774a861ed16d7ff2f1bd90f"
+				  "c7d4d268f186faa8fa83e9f08f677ebf", 32))
+			return 26;
+		puthex(sc_conf + 2, "e021a2b4aa25b799bfaa3860c6307a0b"
+				   "9615eff86654175f0a9783ad473e129b");
+		sc_conf[0] = 2; sc_conf[1] = 0;
+		if (inic_sae_check_confirm(&sae, sc_conf, 34) != 0)
+			return 27;
+		sc_conf[2] ^= 1;
+		if (inic_sae_check_confirm(&sae, sc_conf, 34) == 0)
+			return 28;
+		/* SAE PMK -> PTK with the SHA-256 KDF. */
+		{
+			unsigned char data[76], ptk[48];
+			const unsigned char apm[6] = { 0, 0x11, 0x22, 0x33, 0x44, 0x55 };
+			const unsigned char stam[6] = { 2, 0xaa, 0xaa, 0xaa, 0xaa, 0x01 };
+			unsigned int i;
+
+			memcpy(data, apm, 6);
+			memcpy(data + 6, stam, 6);
+			for (i = 0; i < 32; i++) {
+				data[12 + i] = (unsigned char)i;
+				data[44 + i] = (unsigned char)(32 + i);
+			}
+			inic_sha256_prf(sae.pmk, 32, "Pairwise key expansion",
+					data, 76, ptk, 48);
+			if (!hexeq(ptk, "389e9e032a62f5015d8efc52c9c65cf0"
+					  "6a980cfc87edb125bd4ea888956c8ec4"
+					  "cff37ce63126a25b4e431463b2013c8d", 48))
+				return 29;
+		}
+	}
+
 	printf("test_crypto: ok\n");
 	return 0;
 }
