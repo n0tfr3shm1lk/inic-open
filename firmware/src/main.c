@@ -297,6 +297,7 @@ static int sta_glue_start(int radio, inic_u32 channel, const inic_u8 *ssid,
 	inic_sta_init(st, (p->radio == 1) ? &sta_ops1 : &sta_ops0, mac);
 	if (inic_sta_set_pass(st, pass, pass_len))
 		return -2;
+	inic_sta_set_dhcp(st, 1);
 	if (p->radio == 1)
 		inic_wifi53_tsf_start();
 	else

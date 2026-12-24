@@ -271,6 +271,13 @@ static int read_frame(int fd, int timeout_ms)
 		       inic_get_le32(pay + 48));
 		printf("  last_status: %u  last_reason: 0x%08x\n",
 		       inic_get_le32(pay + 52), inic_get_le32(pay + 56));
+		printf("  dhcp: state %u  ip %u.%u.%u.%u  mask %u.%u.%u.%u\n",
+		       inic_get_le32(pay + 60), pay[64], pay[65], pay[66],
+		       pay[67], pay[68], pay[69], pay[70], pay[71]);
+		printf("        gw %u.%u.%u.%u  dns %u.%u.%u.%u  tx %u  rx %u  lease %u\n",
+		       pay[72], pay[73], pay[74], pay[75], pay[76], pay[77],
+		       pay[78], pay[79], inic_get_le32(pay + 80),
+		       inic_get_le32(pay + 84), inic_get_le32(pay + 88));
 	} else if (type == INIC_MSG_STA_DATA && len == 4) {
 		printf("  status: %d\n", (int)inic_get_le32(pay));
 	} else if (type == INIC_MSG_STA_DATA && len >= 18) {

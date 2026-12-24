@@ -25,6 +25,7 @@
 #define INIC_STA_BEACON_TIMEOUT_US 2000000u /* no beacon -> scan again */
 #define INIC_STA_SCAN_DWELL_US      200000u /* stay on one scan channel */
 #define INIC_STA_EAPOL_MAX 512u
+#define INIC_STA_DHCP_RETRY_US 3000000u /* resend discover/request after this */
 
 struct inic_sta_ops {
 	/* Tune the radio; returns 0 on success. */
@@ -76,6 +77,21 @@ struct inic_sta {
 	inic_u8 rx_gtk_pn[6];
 	inic_u32 eapol_tx;
 	inic_u32 eapol_rx;
+	/* Minimal DHCP client (IPv4, broadcast discover/request). */
+	inic_u8 dhcp_enable;
+	inic_u8 dhcp_state; /* INIC_STA_DHCP_* */
+	inic_u8 dhcp_offer[4];
+	inic_u8 dhcp_server[4];
+	inic_u8 dhcp_ip[4];
+	inic_u8 dhcp_mask[4];
+	inic_u8 dhcp_gw[4];
+	inic_u8 dhcp_dns[4];
+	inic_u32 dhcp_xid;
+	inic_u32 dhcp_last_us;
+	inic_u32 dhcp_lease;
+	inic_u32 dhcp_tx;
+	inic_u32 dhcp_rx;
+	inic_u32 dhcp_retry;
 	inic_u32 last_status;
 	inic_u32 last_reason;
 	inic_u32 last_beacon_us;
@@ -92,6 +108,9 @@ void inic_sta_init(struct inic_sta *st, const struct inic_sta_ops *ops,
  * before inic_sta_start. Returns 0, or -2 for a bad length.
  */
 int inic_sta_set_pass(struct inic_sta *st, const inic_u8 *pass, inic_u32 len);
+
+/* Enable the built-in DHCP client (on by default in main.c). */
+void inic_sta_set_dhcp(struct inic_sta *st, int enable);
 
 /*
  * Start a connection attempt: tune the radio to channel and send a probe

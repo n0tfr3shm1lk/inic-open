@@ -303,6 +303,12 @@ struct inic_ap_sta_info {
 #define INIC_STA_WPA_WAIT_M3     2u /* message 2 sent, waiting for 3 */
 #define INIC_STA_WPA_READY       3u /* PTK/GTK installed, data encrypted */
 
+/* dhcp_state in inic_sta_status_hdr */
+#define INIC_STA_DHCP_OFF         0u
+#define INIC_STA_DHCP_SELECT      1u /* DHCPDISCOVER sent */
+#define INIC_STA_DHCP_REQUEST     2u /* DHCPREQUEST sent */
+#define INIC_STA_DHCP_BOUND       3u /* lease installed */
+
 struct inic_sta_start_req {
 	inic_u32 channel;
 	inic_u32 ssid_len;
@@ -334,6 +340,14 @@ struct inic_sta_status_hdr {
 	inic_u32 eapol_rx;
 	inic_u32 last_status; /* last assoc response status */
 	inic_u32 last_reason; /* subtype<<24 | deauth reason */
+	inic_u32 dhcp_state;  /* INIC_STA_DHCP_* */
+	inic_u8  ip[4];
+	inic_u8  mask[4];
+	inic_u8  gw[4];
+	inic_u8  dns[4];
+	inic_u32 dhcp_tx;
+	inic_u32 dhcp_rx;
+	inic_u32 dhcp_lease;  /* seconds */
 } __packed;
 
 struct inic_ap_status_hdr {

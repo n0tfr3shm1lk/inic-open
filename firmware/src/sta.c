@@ -48,6 +48,11 @@ static const inic_u8 bcast_addr[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 static inic_u8 tx_scratch[INIC_STA_FRAME_MAX];
 static inic_u8 eth_scratch[INIC_AP_DATA_MAX];
 
+static void dhcp_tick(struct inic_sta *st, inic_u32 now_us);
+static void dhcp_link_up(struct inic_sta *st);
+static void dhcp_reset(struct inic_sta *st);
+static void sta_net_rx(struct inic_sta *st, const inic_u8 *eth, inic_u32 len);
+
 static int is_group(const inic_u8 *a)
 {
 	return a[0] & 1;
@@ -251,6 +256,7 @@ static void deliver_llc(struct inic_sta *st, const inic_u8 *da,
 	eth_scratch[12] = p[6];
 	eth_scratch[13] = p[7];
 	inic_memcpy(eth_scratch + 14, p + LLC_SNAP_LEN, plen);
+	sta_net_rx(st, eth_scratch, elen);
 	if (st->ops.to_host)
 		st->ops.to_host(eth_scratch, elen);
 }
@@ -294,16 +300,16 @@ static void derive_ptk(struct inic_sta *st)
 	inic_memcpy(st->tk, ptk + 32, 16);
 }
 
-static void sta_eapol_tx(struct inic_sta *st, inic_u16 key_info,
-			 const inic_u8 *replay, const inic_u8 *nonce,
-			 const inic_u8 *kd, inic_u32 kdlen, int add_mic)
+static inic_u32 eapol_format(struct inic_sta *st, inic_u8 *e,
+			    inic_u16 key_info, const inic_u8 *replay,
+			    const inic_u8 *nonce, const inic_u8 *kd,
+			    inic_u32 kdlen, int add_mic)
 {
-	static inic_u8 e[INIC_STA_EAPOL_MAX];
-	inic_u8 *b = tx_scratch, hash[20];
-	inic_u32 total, i;
+	inic_u8 hash[20];
+	inic_u32 total;
 
-	if (99 + kdlen > sizeof(e) || 32 + 99 + kdlen > INIC_STA_FRAME_MAX)
-		return;
+	if (99 + kdlen > INIC_STA_EAPOL_MAX)
+		return 0;
 	inic_memset(e, 0, 99 + kdlen);
 	e[0] = 2; /* EAPOL version 2 */
 	e[1] = 3; /* EAPOL-Key */
@@ -322,25 +328,90 @@ static void sta_eapol_tx(struct inic_sta *st, inic_u16 key_info,
 		inic_hmac_sha1(st->kck, 16, e, total, hash);
 		inic_memcpy(e + 81, hash, 16);
 	}
+	return total;
+}
+
+static void sta_eapol_send(struct inic_sta *st, const inic_u8 *e,
+			   inic_u32 total, int protect)
+{
+	inic_u8 *b = tx_scratch;
+	inic_u32 i, plen, flen;
 
 	b[0] = 0x08; /* data */
-	b[1] = FC_FLAG_TODS;
+	b[1] = FC_FLAG_TODS | (protect ? FC_FLAG_PROT : 0);
 	b[2] = 0;
 	b[3] = 0;
 	inic_memcpy(b + 4, st->bssid, 6);
 	inic_memcpy(b + 10, st->mac, 6);
 	inic_memcpy(b + 16, st->bssid, 6);
 	sta_set_seq(st, b);
-	for (i = 0; i < LLC_SNAP_LEN; i++)
-		b[24 + i] = (i < 6) ? (i < 2 ? 0xaa : (i == 2 ? 0x03 : 0x00)) :
-				(i == 6 ? 0x88 : 0x8e);
-	inic_memcpy(b + 24 + LLC_SNAP_LEN, e, total);
+	if (!protect) {
+		for (i = 0; i < LLC_SNAP_LEN; i++)
+			b[24 + i] = (i < 6) ? (i < 2 ? 0xaa : (i == 2 ? 0x03 : 0x00)) :
+					(i == 6 ? 0x88 : 0x8e);
+		inic_memcpy(b + 24 + LLC_SNAP_LEN, e, total);
+		flen = 32 + total;
+	} else {
+		static inic_u8 plain[LLC_SNAP_LEN + INIC_STA_EAPOL_MAX];
+		inic_u8 *ccmp = b + MGMT_HDR_LEN;
+
+		plen = LLC_SNAP_LEN + total;
+		if (plen > sizeof(plain) || 24 + 8 + plen + 8 > INIC_STA_FRAME_MAX)
+			return;
+		for (i = 0; i < LLC_SNAP_LEN; i++)
+			plain[i] = (i < 6) ? (i < 2 ? 0xaa : (i == 2 ? 0x03 : 0x00)) :
+					   (i == 6 ? 0x88 : 0x8e);
+		inic_memcpy(plain + LLC_SNAP_LEN, e, total);
+		for (i = 6; i > 0; i--) {
+			st->tx_pn[i - 1]++;
+			if (st->tx_pn[i - 1])
+				break;
+		}
+		ccmp[0] = st->tx_pn[5];
+		ccmp[1] = st->tx_pn[4];
+		ccmp[2] = 0;
+		ccmp[3] = 0x20; /* ExtIV, key id 0 */
+		ccmp[4] = st->tx_pn[3];
+		ccmp[5] = st->tx_pn[2];
+		ccmp[6] = st->tx_pn[1];
+		ccmp[7] = st->tx_pn[0];
+		if (inic_ccmp_encrypt(st->tk, st->tx_pn, b, MGMT_HDR_LEN, 0,
+				      plain, plen, b + MGMT_HDR_LEN + 8)) {
+			st->dropped++;
+			return;
+		}
+		flen = 24 + 8 + plen + 8;
+	}
 	if (!st->ops.tx ||
-	    st->ops.tx(b, 32 + total, data_rate(st), INIC_WIFI_TXF_ACK)) {
+	    st->ops.tx(b, flen, data_rate(st), INIC_WIFI_TXF_ACK)) {
 		st->dropped++;
 		return;
 	}
 	st->eapol_tx++;
+}
+
+static void sta_eapol_tx(struct inic_sta *st, inic_u16 key_info,
+			 const inic_u8 *replay, const inic_u8 *nonce,
+			 const inic_u8 *kd, inic_u32 kdlen, int add_mic)
+{
+	static inic_u8 e[INIC_STA_EAPOL_MAX];
+	inic_u32 total = eapol_format(st, e, key_info, replay, nonce, kd,
+				      kdlen, add_mic);
+
+	if (total)
+		sta_eapol_send(st, e, total, 0);
+}
+
+static void sta_eapol_tx_prot(struct inic_sta *st, inic_u16 key_info,
+			      const inic_u8 *replay, const inic_u8 *nonce,
+			      const inic_u8 *kd, inic_u32 kdlen, int add_mic)
+{
+	static inic_u8 e[INIC_STA_EAPOL_MAX];
+	inic_u32 total = eapol_format(st, e, key_info, replay, nonce, kd,
+				      kdlen, add_mic);
+
+	if (total)
+		sta_eapol_send(st, e, total, 1);
 }
 
 static int eapol_mic_ok(struct inic_sta *st, const inic_u8 *p, inic_u32 len)
@@ -443,6 +514,7 @@ static void handle_msg3(struct inic_sta *st, const inic_u8 *p, inic_u32 len)
 	inic_memset(st->rx_gtk_pn, 0, sizeof(st->rx_gtk_pn));
 	st->wpa_state = INIC_STA_WPA_READY;
 	st->state = INIC_STA_STATE_CONNECTED;
+	dhcp_link_up(st);
 }
 
 /* Group key handshake, message 1/2: install the new GTK and send 2/2. */
@@ -478,9 +550,9 @@ static void handle_group_msg1(struct inic_sta *st, const inic_u8 *p,
 	inic_memset(st->rx_gtk_pn, 0, sizeof(st->rx_gtk_pn));
 	inic_memcpy(st->replay, p + 9, 8);
 	inic_memset(zero, 0, sizeof(zero));
-	/* Message 2: version 2 | MIC | Secure, no key data. */
-	sta_eapol_tx(st, (inic_u16)((ki & 3) | 0x0302), st->replay, zero,
-		     (const inic_u8 *)0, 0, 1);
+	/* Group message 2: protected by the PTK, no key data. */
+	sta_eapol_tx_prot(st, (inic_u16)((ki & 3) | 0x0302), st->replay, zero,
+			  (const inic_u8 *)0, 0, 1);
 }
 
 static void sta_eapol_rx(struct inic_sta *st, const inic_u8 *p, inic_u32 len)
@@ -522,6 +594,7 @@ static void sta_drop_to_scan(struct inic_sta *st)
 	inic_memset(st->rx_pn, 0, sizeof(st->rx_pn));
 	inic_memset(st->rx_gtk_pn, 0, sizeof(st->rx_gtk_pn));
 	st->gtk_len = 0;
+	dhcp_reset(st);
 	st->scan_fresh = 0;
 	st->last_scan_us = st->now_us;
 	send_probe(st);
@@ -613,6 +686,7 @@ static void rx_mgmt(struct inic_sta *st, const inic_u8 *f, inic_u32 len)
 			inic_memset(st->rx_gtk_pn, 0, sizeof(st->rx_gtk_pn));
 		} else {
 			st->state = INIC_STA_STATE_CONNECTED;
+			dhcp_link_up(st);
 		}
 		break;
 	}
@@ -744,6 +818,16 @@ void inic_sta_init(struct inic_sta *st, const struct inic_sta_ops *ops,
 	inic_memcpy(st->mac, mac, 6);
 }
 
+void inic_sta_set_dhcp(struct inic_sta *st, int enable)
+{
+	st->dhcp_enable = enable ? 1 : 0;
+	dhcp_reset(st);
+	if (st->dhcp_enable && st->running &&
+	    st->state == INIC_STA_STATE_CONNECTED &&
+	    (!st->wpa || st->wpa_state == INIC_STA_WPA_READY))
+		dhcp_link_up(st);
+}
+
 int inic_sta_set_pass(struct inic_sta *st, const inic_u8 *pass, inic_u32 len)
 {
 	if (len == 0) {
@@ -782,6 +866,12 @@ int inic_sta_start(struct inic_sta *st, inic_u32 channel, const inic_u8 *ssid,
 	st->dropped = 0;
 	st->eapol_tx = 0;
 	st->eapol_rx = 0;
+	dhcp_reset(st);
+	st->dhcp_xid = 0x39000000u ^ st->now_us ^
+		((inic_u32)st->mac[2] << 16) ^ (inic_u32)st->mac[5];
+	st->dhcp_tx = 0;
+	st->dhcp_rx = 0;
+	st->dhcp_retry = 0;
 	st->last_status = 0;
 	st->last_reason = 0;
 	st->last_beacon_us = 0;
@@ -808,6 +898,7 @@ void inic_sta_stop(struct inic_sta *st)
 	st->running = 0;
 	st->state = 0;
 	st->wpa_state = st->wpa ? INIC_STA_WPA_WAIT_M1 : 0;
+	dhcp_reset(st);
 }
 
 void inic_sta_rx(struct inic_sta *st, const inic_u8 *frame, inic_u32 len)
@@ -837,8 +928,10 @@ void inic_sta_tick(struct inic_sta *st, inic_u32 now_us)
 			sta_drop_to_scan(st);
 			return;
 		}
-		if (st->state == INIC_STA_STATE_CONNECTED)
+		if (st->state == INIC_STA_STATE_CONNECTED) {
+			dhcp_tick(st, now_us);
 			return;
+		}
 		/* WPA: fall through for the assoc retry below. */
 	}
 	if (st->state == INIC_STA_STATE_SCAN) {
@@ -939,6 +1032,316 @@ int inic_sta_tx_eth(struct inic_sta *st, const inic_u8 *eth, inic_u32 len)
 	return 0;
 }
 
+/* ---- minimal DHCP client + ARP responder ------------------------------ */
+
+#define DHCP_CLIENT_PORT 68u
+#define DHCP_SERVER_PORT 67u
+#define DHCP_FIXED_LEN   240u /* BOOTP header + magic cookie */
+#define DHCP_TOTAL_LEN   300u
+
+static inic_u32 csum_add(const inic_u8 *p, inic_u32 len, inic_u32 sum)
+{
+	while (len > 1) {
+		sum += ((inic_u32)p[0] << 8) | p[1];
+		p += 2;
+		len -= 2;
+	}
+	if (len)
+		sum += (inic_u32)p[0] << 8;
+	while (sum >> 16)
+		sum = (sum & 0xffffu) + (sum >> 16);
+	return sum;
+}
+
+static inic_u16 csum_finish(inic_u32 sum)
+{
+	while (sum >> 16)
+		sum = (sum & 0xffffu) + (sum >> 16);
+	return (inic_u16)~sum;
+}
+
+static void put_be32(inic_u8 *p, inic_u32 v)
+{
+	p[0] = (inic_u8)(v >> 24);
+	p[1] = (inic_u8)(v >> 16);
+	p[2] = (inic_u8)(v >> 8);
+	p[3] = (inic_u8)v;
+}
+
+static inic_u32 get_be32(const inic_u8 *p)
+{
+	return ((inic_u32)p[0] << 24) | ((inic_u32)p[1] << 16) |
+	       ((inic_u32)p[2] << 8) | p[3];
+}
+
+static void dhcp_tx(struct inic_sta *st, inic_u8 msgtype,
+		    const inic_u8 *req_ip, const inic_u8 *server_ip)
+{
+	static inic_u8 eth[14 + 20 + 8 + DHCP_TOTAL_LEN];
+	static const inic_u8 bcast_ip[4] = { 255, 255, 255, 255 };
+	inic_u8 *ip = eth + 14, *udp = ip + 20, *dh = udp + 8, *p;
+	inic_u8 *end = dh + DHCP_TOTAL_LEN;
+	inic_u32 i, sum;
+
+	inic_memset(eth, 0, sizeof(eth));
+	for (i = 0; i < 6; i++)
+		eth[i] = 0xff;
+	inic_memcpy(eth + 6, st->mac, 6);
+	eth[12] = 0x08;
+	eth[13] = 0x00;
+
+	ip[0] = 0x45;
+	put_be16(ip + 2, 20 + 8 + DHCP_TOTAL_LEN);
+	ip[8] = 64;
+	ip[9] = 17;
+	/* 0.0.0.0 -> 255.255.255.255 */
+	inic_memcpy(ip + 16, bcast_ip, 4);
+	put_be16(ip + 10, csum_finish(csum_add(ip, 20, 0)));
+
+	put_be16(udp + 0, DHCP_CLIENT_PORT);
+	put_be16(udp + 2, DHCP_SERVER_PORT);
+	put_be16(udp + 4, 8 + DHCP_TOTAL_LEN);
+	dh[0] = 1; /* BOOTREQUEST */
+	dh[1] = 1; /* Ethernet */
+	dh[2] = 6; /* MAC length */
+	put_be32(dh + 4, st->dhcp_xid);
+	put_be16(dh + 10, 0x8000); /* broadcast reply */
+	inic_memcpy(dh + 28, st->mac, 6); /* chaddr */
+	dh[236] = 0x63;
+	dh[237] = 0x82;
+	dh[238] = 0x53;
+	dh[239] = 0x63;
+
+	p = dh + DHCP_FIXED_LEN;
+	*p++ = 53; *p++ = 1; *p++ = msgtype;
+	if (msgtype == 3 && req_ip && server_ip) {
+		*p++ = 50; *p++ = 4; inic_memcpy(p, req_ip, 4); p += 4;
+		*p++ = 54; *p++ = 4; inic_memcpy(p, server_ip, 4); p += 4;
+	}
+	*p++ = 61; *p++ = 7; *p++ = 1;
+	inic_memcpy(p, st->mac, 6); p += 6;
+	*p++ = 55; *p++ = 3; *p++ = 1; *p++ = 3; *p++ = 6;
+	*p++ = 255;
+	while (p < end)
+		*p++ = 0;
+
+	sum = csum_add(ip + 12, 4, 0);
+	sum = csum_add(ip + 16, 4, sum);
+	sum += 17u + 8u + DHCP_TOTAL_LEN;
+	sum = csum_add(udp, 8 + DHCP_TOTAL_LEN, sum);
+	put_be16(udp + 6, csum_finish(sum));
+
+	if (inic_sta_tx_eth(st, eth, sizeof(eth)) == 0) {
+		st->dhcp_tx++;
+		st->dhcp_last_us = st->now_us;
+	}
+}
+
+static void dhcp_discover(struct inic_sta *st)
+{
+	st->dhcp_xid += 0x6d2b79f5u;
+	st->dhcp_xid ^= st->now_us + (++st->nonce_ctr);
+	if (!st->dhcp_xid)
+		st->dhcp_xid = 1;
+	st->dhcp_state = INIC_STA_DHCP_SELECT;
+	inic_memset(st->dhcp_offer, 0, 4);
+	dhcp_tx(st, 1, (const inic_u8 *)0, (const inic_u8 *)0);
+}
+
+static void dhcp_request(struct inic_sta *st)
+{
+	st->dhcp_state = INIC_STA_DHCP_REQUEST;
+	dhcp_tx(st, 3, st->dhcp_offer, st->dhcp_server);
+}
+
+static void dhcp_reset(struct inic_sta *st)
+{
+	st->dhcp_state = INIC_STA_DHCP_OFF;
+	inic_memset(st->dhcp_offer, 0, 4);
+	inic_memset(st->dhcp_server, 0, 4);
+	inic_memset(st->dhcp_ip, 0, 4);
+	inic_memset(st->dhcp_mask, 0, 4);
+	inic_memset(st->dhcp_gw, 0, 4);
+	inic_memset(st->dhcp_dns, 0, 4);
+	st->dhcp_lease = 0;
+	st->dhcp_last_us = st->now_us;
+}
+
+static void dhcp_link_up(struct inic_sta *st)
+{
+	dhcp_reset(st);
+	if (st->dhcp_enable)
+		dhcp_discover(st);
+}
+
+static void dhcp_tick(struct inic_sta *st, inic_u32 now_us)
+{
+	if (!st->dhcp_enable || !st->running ||
+	    st->state != INIC_STA_STATE_CONNECTED ||
+	    (st->wpa && st->wpa_state != INIC_STA_WPA_READY))
+		return;
+	if (st->dhcp_state != INIC_STA_DHCP_SELECT &&
+	    st->dhcp_state != INIC_STA_DHCP_REQUEST)
+		return;
+	if ((inic_u32)(now_us - st->dhcp_last_us) < INIC_STA_DHCP_RETRY_US)
+		return;
+	st->dhcp_retry++;
+	if (st->dhcp_state == INIC_STA_DHCP_SELECT)
+		dhcp_discover(st);
+	else
+		dhcp_request(st);
+}
+
+static void arp_reply(struct inic_sta *st, const inic_u8 *eth, inic_u32 len)
+{
+	const inic_u8 *a = eth + 14;
+	static inic_u8 r[42];
+	inic_u32 have_ip = st->dhcp_state == INIC_STA_DHCP_BOUND &&
+		(st->dhcp_ip[0] | st->dhcp_ip[1] | st->dhcp_ip[2] |
+		 st->dhcp_ip[3]);
+
+	if (!have_ip || len < 42 || get_be16(a + 6) != 1 ||
+		inic_memcmp(a + 24, st->dhcp_ip, 4) != 0)
+		return;
+	inic_memcpy(r, a + 8, 6); /* requester MAC */
+	inic_memcpy(r + 6, st->mac, 6);
+	r[12] = 0x08;
+	r[13] = 0x06;
+	put_be16(r + 14, 1); /* Ethernet */
+	put_be16(r + 16, 0x0800);
+	r[18] = 6;
+	r[19] = 4;
+	put_be16(r + 20, 2); /* reply */
+	inic_memcpy(r + 22, st->mac, 6);
+	inic_memcpy(r + 28, st->dhcp_ip, 4);
+	inic_memcpy(r + 32, a + 8, 6);
+	inic_memcpy(r + 38, a + 14, 4);
+	inic_sta_tx_eth(st, r, sizeof(r));
+}
+
+static void dhcp_rx(struct inic_sta *st, const inic_u8 *eth, inic_u32 len)
+{
+	const inic_u8 *ip, *udp, *dh, *opts, *optend;
+	inic_u8 mtype = 0, got_mask = 0, got_gw = 0, got_dns = 0, got_srv = 0;
+	inic_u8 mask[4] = { 0 }, gw[4] = { 0 }, dns[4] = { 0 };
+	inic_u8 srv[4] = { 0 };
+	inic_u32 ihl, tot, ulen, i, lease = 0;
+
+	if (len < 14 + 20 + 8 + DHCP_FIXED_LEN || eth[12] != 0x08 ||
+	    eth[13] != 0x00)
+		return;
+	ip = eth + 14;
+	if ((ip[0] >> 4) != 4)
+		return;
+	ihl = (inic_u32)(ip[0] & 0x0f) * 4u;
+	if (ihl < 20 || ip[9] != 17)
+		return;
+	tot = get_be16(ip + 2);
+	if (tot < ihl + 8 || 14 + tot > len)
+		return;
+	udp = ip + ihl;
+	if (get_be16(udp) != DHCP_SERVER_PORT ||
+	    get_be16(udp + 2) != DHCP_CLIENT_PORT)
+		return;
+	ulen = get_be16(udp + 4);
+	if (ulen < 8 + DHCP_FIXED_LEN || ihl + ulen > tot)
+		return;
+	dh = udp + 8;
+	if (dh[0] != 2 || dh[1] != 1 || dh[2] != 6 ||
+	    get_be32(dh + 4) != st->dhcp_xid ||
+	    inic_memcmp(dh + 28, st->mac, 6) != 0 ||
+	    get_be32(dh + 236) != 0x63825363u)
+		return;
+
+	opts = dh + DHCP_FIXED_LEN;
+	optend = udp + ulen;
+	for (i = 0; opts + i < optend;) {
+		inic_u8 code = opts[i++];
+		inic_u8 olen2;
+
+		if (code == 0)
+			continue;
+		if (code == 255 || opts + i >= optend)
+			break;
+		olen2 = opts[i++];
+		if (opts + i + olen2 > optend)
+			break;
+		if (code == 53 && olen2 >= 1)
+			mtype = opts[i];
+		else if (code == 54 && olen2 >= 4) {
+			inic_memcpy(srv, opts + i, 4);
+			got_srv = 1;
+		} else if (code == 1 && olen2 >= 4) {
+			inic_memcpy(mask, opts + i, 4);
+			got_mask = 1;
+		} else if (code == 3 && olen2 >= 4) {
+			inic_memcpy(gw, opts + i, 4);
+			got_gw = 1;
+		} else if (code == 6 && olen2 >= 4) {
+			inic_memcpy(dns, opts + i, 4);
+			got_dns = 1;
+		} else if (code == 51 && olen2 >= 4) {
+			lease = get_be32(opts + i);
+		}
+		i += olen2;
+	}
+	if (!mtype)
+		return;
+	if (mtype == 2 && st->dhcp_state == INIC_STA_DHCP_SELECT) {
+		if (!(dh[16] | dh[17] | dh[18] | dh[19]))
+			return;
+		inic_memcpy(st->dhcp_offer, dh + 16, 4);
+		if (got_srv)
+			inic_memcpy(st->dhcp_server, srv, 4);
+		else
+			inic_memcpy(st->dhcp_server, ip + 12, 4);
+		if (got_mask)
+			inic_memcpy(st->dhcp_mask, mask, 4);
+		if (got_gw)
+			inic_memcpy(st->dhcp_gw, gw, 4);
+		if (got_dns)
+			inic_memcpy(st->dhcp_dns, dns, 4);
+		st->dhcp_rx++;
+		dhcp_request(st);
+	} else if (mtype == 5 &&
+		   (st->dhcp_state == INIC_STA_DHCP_REQUEST ||
+		    st->dhcp_state == INIC_STA_DHCP_BOUND)) {
+		if (!(dh[16] | dh[17] | dh[18] | dh[19]))
+			return;
+		inic_memcpy(st->dhcp_ip, dh + 16, 4);
+		if (got_mask)
+			inic_memcpy(st->dhcp_mask, mask, 4);
+		else if (!(st->dhcp_mask[0] | st->dhcp_mask[1] |
+			   st->dhcp_mask[2] | st->dhcp_mask[3]))
+			st->dhcp_mask[0] = st->dhcp_mask[1] = 255;
+		if (got_gw)
+			inic_memcpy(st->dhcp_gw, gw, 4);
+		else if (!(st->dhcp_gw[0] | st->dhcp_gw[1] |
+			   st->dhcp_gw[2] | st->dhcp_gw[3]))
+			inic_memcpy(st->dhcp_gw, ip + 12, 4);
+		if (got_dns)
+			inic_memcpy(st->dhcp_dns, dns, 4);
+		st->dhcp_lease = lease;
+		st->dhcp_state = INIC_STA_DHCP_BOUND;
+		st->dhcp_rx++;
+	} else if (mtype == 6 &&
+		   (st->dhcp_state == INIC_STA_DHCP_REQUEST ||
+		    st->dhcp_state == INIC_STA_DHCP_SELECT)) {
+		st->dhcp_rx++;
+		dhcp_discover(st);
+	}
+}
+
+static void sta_net_rx(struct inic_sta *st, const inic_u8 *eth, inic_u32 len)
+{
+	if (len < 14)
+		return;
+	if (eth[12] == 0x08 && eth[13] == 0x06)
+		arp_reply(st, eth, len);
+	else if (eth[12] == 0x08 && eth[13] == 0x00 && st->dhcp_enable)
+		dhcp_rx(st, eth, len);
+}
+
 inic_u32 inic_sta_status(const struct inic_sta *st, inic_u8 *out, inic_u32 max)
 {
 	inic_u8 *p = out;
@@ -960,5 +1363,13 @@ inic_u32 inic_sta_status(const struct inic_sta *st, inic_u8 *out, inic_u32 max)
 	inic_put_le32(p + 48, st->eapol_rx);
 	inic_put_le32(p + 52, st->last_status);
 	inic_put_le32(p + 56, st->last_reason);
+	inic_put_le32(p + 60, st->dhcp_state);
+	inic_memcpy(p + 64, st->dhcp_ip, 4);
+	inic_memcpy(p + 68, st->dhcp_mask, 4);
+	inic_memcpy(p + 72, st->dhcp_gw, 4);
+	inic_memcpy(p + 76, st->dhcp_dns, 4);
+	inic_put_le32(p + 80, st->dhcp_tx);
+	inic_put_le32(p + 84, st->dhcp_rx);
+	inic_put_le32(p + 88, st->dhcp_lease);
 	return sizeof(struct inic_sta_status_hdr);
 }

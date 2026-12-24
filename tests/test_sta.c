@@ -166,6 +166,7 @@ static unsigned int make_fromds_qos(unsigned char *b, const unsigned char *sa)
 }
 
 static int run_wpa(void);
+static int run_dhcp(void);
 
 int main(void)
 {
@@ -229,7 +230,7 @@ int main(void)
 
 	/* Status layout. */
 	{
-		unsigned char out[64];
+		unsigned char out[128];
 		unsigned int l = inic_sta_status(&st, out, sizeof(out));
 
 		if (l != sizeof(struct inic_sta_status_hdr) ||
@@ -298,6 +299,12 @@ int main(void)
 	if (st.running || st.state)
 		return 15;
 
+	{
+		int rc = run_dhcp();
+
+		if (rc)
+			return rc;
+	}
 	return run_wpa();
 }
 
@@ -655,9 +662,20 @@ static int run_wpa(void)
 		    nsent != 13 || st.eapol_tx != 5)
 			return 77;
 		{
-			unsigned char *e = sent[12] + 32;
-			unsigned char buf[99], h[20];
+			unsigned char plain[160], buf[99], dpn[6], h[20];
+			unsigned int plen = 0;
+			unsigned char *e = plain + 8;
 
+			if (sent[12][1] != 0x41 || sent_len[12] != 24 + 8 + 8 + 99 + 8)
+				return 78;
+			dpn[5] = sent[12][24]; dpn[4] = sent[12][25];
+			dpn[3] = sent[12][28]; dpn[2] = sent[12][29];
+			dpn[1] = sent[12][30]; dpn[0] = sent[12][31];
+			if (inic_ccmp_decrypt(ptk + 32, dpn, sent[12], 24, 0,
+					     sent[12] + 32, sent_len[12] - 32,
+					     plain, &plen) != 0 ||
+			    plen != 8 + 99 || plain[6] != 0x88 || plain[7] != 0x8e)
+				return 78;
 			memcpy(buf, e, 99);
 			memset(buf + 81, 0, 16);
 			inic_hmac_sha1(ptk, 16, buf, 99, h);
@@ -702,5 +720,182 @@ static int run_wpa(void)
 		}
 	}
 	printf("test_sta: ok (open + wpa2 + rekey + beacon timeout)\n");
+	return 0;
+}
+
+/* ---- minimal DHCP + ARP responder host test --------------------------- */
+
+static void put_be32(unsigned char *p, unsigned int v)
+{
+	p[0] = (unsigned char)(v >> 24);
+	p[1] = (unsigned char)(v >> 16);
+	p[2] = (unsigned char)(v >> 8);
+	p[3] = (unsigned char)v;
+}
+
+static unsigned int make_dhcp_reply_eth(unsigned char *eth, unsigned char mtype,
+					unsigned int xid,
+					const unsigned char yiaddr[4],
+					const unsigned char srv[4])
+{
+	static const unsigned char bcast_ip[4] = { 255, 255, 255, 255 };
+	unsigned char *ip = eth + 14, *udp = ip + 20, *dh = udp + 8, *p;
+	static const unsigned char mask[4] = { 255, 255, 255, 0 };
+	static const unsigned char gw[4] = { 192, 168, 178, 1 };
+
+	memset(eth, 0, 342);
+	memcpy(eth, sta_mac, 6);
+	memcpy(eth + 6, ap_mac, 6);
+	eth[12] = 0x08;
+	eth[13] = 0x00;
+	ip[0] = 0x45;
+	put_be16(ip + 2, 328);
+	ip[8] = 64;
+	ip[9] = 17;
+	memcpy(ip + 12, srv, 4);
+	memcpy(ip + 16, bcast_ip, 4);
+	put_be16(udp + 0, 67);
+	put_be16(udp + 2, 68);
+	put_be16(udp + 4, 308);
+	dh[0] = 2;
+	dh[1] = 1;
+	dh[2] = 6;
+	put_be32(dh + 4, xid);
+	memcpy(dh + 16, yiaddr, 4);
+	memcpy(dh + 28, sta_mac, 6);
+	dh[236] = 0x63;
+	dh[237] = 0x82;
+	dh[238] = 0x53;
+	dh[239] = 0x63;
+	p = dh + 240;
+	*p++ = 53; *p++ = 1; *p++ = mtype;
+	*p++ = 54; *p++ = 4; memcpy(p, srv, 4); p += 4;
+	*p++ = 1; *p++ = 4; memcpy(p, mask, 4); p += 4;
+	*p++ = 3; *p++ = 4; memcpy(p, gw, 4); p += 4;
+	*p++ = 6; *p++ = 4; memcpy(p, gw, 4); p += 4;
+	*p++ = 51; *p++ = 4; put_be32(p, 3600); p += 4;
+	*p++ = 255;
+	while (p < dh + 300)
+		*p++ = 0;
+	return 342;
+}
+
+static unsigned int wrap_fromds(unsigned char *f, const unsigned char *eth,
+				unsigned int elen)
+{
+	memset(f, 0, 24 + 8 + elen);
+	f[0] = 0x08;
+	f[1] = 0x02; /* FromDS */
+	memcpy(f + 4, sta_mac, 6);
+	memcpy(f + 10, ap_mac, 6);
+	memcpy(f + 16, ap_mac, 6);
+	f[24] = 0xaa; f[25] = 0xaa; f[26] = 0x03;
+	f[27] = 0; f[28] = 0; f[29] = 0;
+	f[30] = eth[12];
+	f[31] = eth[13];
+	memcpy(f + 32, eth + 14, elen - 14);
+	return 32 + elen - 14;
+}
+
+static int run_dhcp(void)
+{
+	struct inic_sta st;
+	unsigned char f[512], eth[512], out[128];
+	unsigned char offer_ip[4] = { 192, 168, 178, 123 };
+	unsigned char srv[4] = { 192, 168, 178, 1 };
+	unsigned int n, xid, l;
+
+	inic_sta_init(&st, &ops, sta_mac);
+	inic_sta_set_dhcp(&st, 1);
+	nsent = 0;
+	to_host_len = 0;
+	if (inic_sta_start(&st, 6, (const unsigned char *)"dhcp24", 6) != 0)
+		return 90;
+	n = make_beacon(f, "dhcp24");
+	inic_sta_rx(&st, f, n);
+	n = make_auth_rsp(f, sta_mac, 2, 0);
+	inic_sta_rx(&st, f, n);
+	n = make_assoc_rsp(f, sta_mac, 0);
+	inic_sta_rx(&st, f, n);
+	if (st.state != INIC_STA_STATE_CONNECTED ||
+	    st.dhcp_state != INIC_STA_DHCP_SELECT || nsent != 4 ||
+	    st.dhcp_tx != 1)
+		return 91;
+	/* Discover frame: broadcast Ethernet/IP, UDP 68->67, DHCP option 53=1. */
+	if (sent[3][0] != 0x08 || sent[3][1] != 0x01 ||
+	    sent_len[3] != 24 + 8 + 328 || sent[3][24] != 0xaa ||
+	    sent[3][30] != 0x08 || sent[3][31] != 0x00 ||
+	    sent[3][32 + 16] != 255 || sent[3][32 + 17] != 255 ||
+	    sent[3][32 + 18] != 255 || sent[3][32 + 19] != 255 ||
+	    sent[3][32 + 20] != 0 || sent[3][32 + 21] != 68 ||
+	    sent[3][32 + 22] != 0 || sent[3][32 + 23] != 67 ||
+	    sent[3][32 + 28] != 1 ||
+	    sent[3][32 + 28 + 236] != 0x63 ||
+	    sent[3][32 + 28 + 240] != 53 ||
+	    sent[3][32 + 28 + 242] != 1)
+		return 92;
+	xid = ((unsigned int)sent[3][32 + 28 + 4] << 24) |
+	      ((unsigned int)sent[3][32 + 28 + 5] << 16) |
+	      ((unsigned int)sent[3][32 + 28 + 6] << 8) |
+	      sent[3][32 + 28 + 7];
+	if (xid == 0 || xid != st.dhcp_xid)
+		return 93;
+	/* DHCPOFFER -> DHCPREQUEST with requested IP and server id. */
+	make_dhcp_reply_eth(eth, 2, xid, offer_ip, srv);
+	n = wrap_fromds(f, eth, 342);
+	inic_sta_rx(&st, f, n);
+	if (st.dhcp_state != INIC_STA_DHCP_REQUEST || nsent != 5 ||
+	    st.dhcp_rx != 1 || st.dhcp_tx != 2)
+		return 94;
+	if (sent[4][32 + 28 + 240] != 53 ||
+	    sent[4][32 + 28 + 242] != 3 ||
+	    sent[4][32 + 28 + 243] != 50 ||
+	    memcmp(sent[4] + 32 + 28 + 245, offer_ip, 4) != 0 ||
+	    sent[4][32 + 28 + 249] != 54 ||
+	    memcmp(sent[4] + 32 + 28 + 251, srv, 4) != 0)
+		return 95;
+	/* DHCPACK -> lease bound and exposed in status. */
+	make_dhcp_reply_eth(eth, 5, xid, offer_ip, srv);
+	n = wrap_fromds(f, eth, 342);
+	inic_sta_rx(&st, f, n);
+	if (st.dhcp_state != INIC_STA_DHCP_BOUND || nsent != 5 ||
+	    st.dhcp_rx != 2)
+		return 96;
+	l = inic_sta_status(&st, out, sizeof(out));
+	if (l != sizeof(struct inic_sta_status_hdr) ||
+	    inic_get_le32(out + 60) != INIC_STA_DHCP_BOUND ||
+	    memcmp(out + 64, offer_ip, 4) != 0 ||
+	    memcmp(out + 68, "\xff\xff\xff\x00", 4) != 0 ||
+	    memcmp(out + 72, srv, 4) != 0 ||
+	    inic_get_le32(out + 80) != 2 ||
+	    inic_get_le32(out + 84) != 2 ||
+	    inic_get_le32(out + 88) != 3600)
+		return 97;
+	/* ARP request for the leased IP gets a reply from the station MAC. */
+	memset(eth, 0, 42);
+	memcpy(eth, bcast, 6);
+	memcpy(eth + 6, peer_mac, 6);
+	eth[12] = 0x08;
+	eth[13] = 0x06;
+	put_be16(eth + 14, 1);
+	put_be16(eth + 16, 0x0800);
+	eth[18] = 6;
+	eth[19] = 4;
+	put_be16(eth + 20, 1);
+	memcpy(eth + 22, peer_mac, 6);
+	eth[28] = 192; eth[29] = 168; eth[30] = 178; eth[31] = 1;
+	memcpy(eth + 38, offer_ip, 4);
+	n = wrap_fromds(f, eth, 42);
+	inic_sta_rx(&st, f, n);
+	if (nsent != 6 || sent[5][0] != 0x08 || sent[5][1] != 0x01 ||
+	    sent[5][30] != 0x08 || sent[5][31] != 0x06 ||
+	    sent[5][32 + 6] != 0 || sent[5][32 + 7] != 2 ||
+	    memcmp(sent[5] + 32 + 8, sta_mac, 6) != 0 ||
+	    memcmp(sent[5] + 32 + 14, offer_ip, 4) != 0 ||
+	    memcmp(sent[5] + 32 + 18, peer_mac, 6) != 0 ||
+	    sent[5][32 + 24] != 192 || sent[5][32 + 25] != 168 ||
+	    sent[5][32 + 26] != 178 || sent[5][32 + 27] != 1)
+		return 98;
+	printf("test_dhcp: ok\n");
 	return 0;
 }

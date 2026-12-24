@@ -319,6 +319,9 @@ struct inic_sta_status_hdr {    /* зміщення: 0 running, 4 channel, 8 bss
     u32 state, rx_mgmt, rx_data, tx_data, dropped;
     u32 wpa, wpa_state, eapol_tx, eapol_rx;
     u32 last_status, last_reason; /* 52 status асоціації, 56 subtype<<24 | reason */
+    u32 dhcp_state;             /* 60 INIC_STA_DHCP_* */
+    u8  ip[4], mask[4], gw[4], dns[4]; /* 64, 68, 72, 76 */
+    u32 dhcp_tx, dhcp_rx, dhcp_lease; /* 80, 84, 88 (lease у секундах) */
 };
 ```
 
@@ -328,7 +331,14 @@ struct inic_sta_status_hdr {    /* зміщення: 0 running, 4 channel, 8 bss
 встановлені; `state` стає `4`). `last_status` — код відповіді асоціації
 (0 = успіх), `last_reason` — останній deauth/disassoc: subtype у бітах
 24..31, reason у бітах 0..15. Значення `0xff000000` означає втрату beacon
-(таймаут), а не справжній deauth/disassoc. `STA_START` сама викликає вибір каналу. Коди
+(таймаут), а не справжній deauth/disassoc. `STA_START` сама викликає вибір каналу.
+Після входу в стан `connected` (і готовності WPA) прошивка вмикає
+мінімальний DHCP-клієнт: `dhcp_state` `0` off, `1` select (надіслано
+DHCPDISCOVER), `2` request (надіслано DHCPREQUEST), `3` bound (оренда
+встановлена). Поля `ip/mask/gw/dns` заповнюються з DHCPOFFER/ACK,
+`dhcp_tx`/`dhcp_rx` — лічильники кадрів, `dhcp_lease` — оренда в секундах.
+Поки оренди немає, DISCOVER/REQUEST повторюються кожні 3 с. Для
+встановленої адреси прошивка відповідає на ARP-запити. Коди
 `status` для `STA_START`: `-2` неправильний параметр (у т.ч. пароль не
 8..63 байт), `-3` канал відхилено радіо, `-4` немає операцій радіо, `-5` у
 прошивку ще не завантажено EEPROM (MAC). `STA_DATA`: `-1` клієнт не
