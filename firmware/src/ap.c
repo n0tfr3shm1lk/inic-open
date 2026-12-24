@@ -62,6 +62,7 @@ static const inic_u8 bcast_addr[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 static const inic_u8 dhcp_server_ip[4] = { 192, 168, 4, 1 };
 static const inic_u8 dhcp_netmask[4] = { 255, 255, 255, 0 };
 static inic_u8 dhcp_tx[14 + 20 + 8 + INIC_AP_DHCP_REPLY_LEN];
+static inic_u8 net_tx[INIC_AP_DATA_MAX];
 
 static inic_u8 tx_scratch[INIC_AP_FRAME_MAX];
 static inic_u8 beacon_scratch[INIC_AP_FRAME_MAX];
@@ -783,6 +784,89 @@ static int ap_dhcp_rx(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
 	return 1;
 }
 
+/* Answer ARP for the AP gateway address 192.168.4.1. */
+static int ap_arp_rx(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
+{
+	const inic_u8 *a;
+	inic_u8 *e = net_tx, *r;
+
+	if (len < 42 || eth[12] != 0x08 || eth[13] != 0x06)
+		return 0;
+	a = eth + 14;
+	if (be16(a) != 1 || be16(a + 2) != 0x0800 || a[4] != 6 ||
+	    a[5] != 4 || be16(a + 6) != 1) /* ARP request */
+		return 0;
+	if (inic_memcmp(a + 24, dhcp_server_ip, 4)) /* target IP */
+		return 0;
+
+	inic_memcpy(e, eth + 6, 6); /* reply to sender */
+	inic_memcpy(e + 6, ap->mac, 6);
+	e[12] = 0x08;
+	e[13] = 0x06;
+	r = e + 14;
+	put_be16(r, 1);
+	put_be16(r + 2, 0x0800);
+	r[4] = 6;
+	r[5] = 4;
+	put_be16(r + 6, 2); /* ARP reply */
+	inic_memcpy(r + 8, ap->mac, 6); /* sender MAC = AP */
+	inic_memcpy(r + 14, dhcp_server_ip, 4);
+	inic_memcpy(r + 18, a + 8, 6); /* target MAC = requester */
+	inic_memcpy(r + 24, a + 14, 4); /* target IP = requester IP */
+	inic_ap_tx_eth(ap, e, 42);
+	return 1;
+}
+
+/* Answer ICMP echo requests addressed to the AP gateway address. */
+static int ap_icmp_rx(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
+{
+	const inic_u8 *ip, *icmp;
+	inic_u8 *e = net_tx, *rip, *ricmp;
+	inic_u32 ihl, icmp_len, total;
+
+	if (len < 14 + 20 + 8 || eth[12] != 0x08 || eth[13] != 0x00)
+		return 0;
+	ip = eth + 14;
+	if ((ip[0] >> 4) != 4 || ip[9] != 1)
+		return 0;
+	ihl = (inic_u32)(ip[0] & 0x0f) * 4u;
+	if (ihl < 20 || ihl > 60 || len < 14 + ihl + 8)
+		return 0;
+	if (inic_memcmp(ip + 16, dhcp_server_ip, 4))
+		return 0;
+	icmp = ip + ihl;
+	if (icmp[0] != 8 || icmp[1] != 0) /* echo request */
+		return 0;
+	icmp_len = len - 14 - ihl;
+	total = 14 + 20 + icmp_len;
+	if (total > INIC_AP_DATA_MAX)
+		return 0;
+
+	inic_memcpy(e, eth + 6, 6);
+	inic_memcpy(e + 6, ap->mac, 6);
+	e[12] = 0x08;
+	e[13] = 0x00;
+	rip = e + 14;
+	inic_memset(rip, 0, 20);
+	rip[0] = 0x45;
+	put_be16(rip + 2, 20 + icmp_len);
+	rip[8] = 64;
+	rip[9] = 1;
+	inic_memcpy(rip + 12, dhcp_server_ip, 4);
+	inic_memcpy(rip + 16, ip + 12, 4); /* destination = requester */
+	put_be16(rip + 10, (inic_u16)ip_csum(rip, 20));
+
+	ricmp = rip + 20;
+	inic_memcpy(ricmp, icmp, icmp_len);
+	ricmp[0] = 0; /* echo reply */
+	ricmp[1] = 0;
+	ricmp[2] = 0;
+	ricmp[3] = 0;
+	put_be16(ricmp + 2, (inic_u16)ip_csum(ricmp, icmp_len));
+	inic_ap_tx_eth(ap, e, total);
+	return 1;
+}
+
 int inic_ap_tx_eth(struct inic_ap *ap, const inic_u8 *eth, inic_u32 len)
 {
 	const inic_u8 *dst;
@@ -932,6 +1016,10 @@ static void rx_data(struct inic_ap *ap, const inic_u8 *f, inic_u32 len)
 	inic_memcpy(eth_scratch + 14, p + LLC_SNAP_LEN, plen);
 	ap->rx_data++;
 	if (ap_dhcp_rx(ap, eth_scratch, elen))
+		return;
+	if (ap_arp_rx(ap, eth_scratch, elen))
+		return;
+	if (ap_icmp_rx(ap, eth_scratch, elen))
 		return;
 
 	if (!is_group(da)) {

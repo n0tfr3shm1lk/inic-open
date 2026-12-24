@@ -327,6 +327,67 @@ static void test_dhcp_server(void)
 	CHECK(o < dhoff + 300);
 }
 
+static void test_gateway_arp_icmp(void)
+{
+	unsigned char arp[28], ip[64];
+	unsigned int i;
+
+	start_ap(6, 0);
+	join(STA_A);
+
+	memset(arp, 0, sizeof(arp));
+	arp[0] = 0; arp[1] = 1;
+	arp[2] = 0x08; arp[3] = 0x00;
+	arp[4] = 6; arp[5] = 4;
+	arp[6] = 0; arp[7] = 1; /* request */
+	memcpy(arp + 8, STA_A, 6);
+	arp[14] = 192; arp[15] = 168; arp[16] = 4; arp[17] = 10;
+	arp[24] = 192; arp[25] = 168; arp[26] = 4; arp[27] = 1;
+	send_data(STA_A, BCAST, 0, 0x01, arp, sizeof(arp), 0x0806);
+	CHECK(ntx == 1 && host_count == 0);
+	CHECK(txq[0].f[0] == 0x08 && memcmp(txq[0].f + 4, STA_A, 6) == 0);
+	CHECK(txq[0].f[30] == 0x08 && txq[0].f[31] == 0x06);
+	CHECK(txq[0].f[38] == 0 && txq[0].f[39] == 2); /* reply */
+	CHECK(memcmp(txq[0].f + 40, AP_MAC, 6) == 0);
+	CHECK(txq[0].f[46] == 192 && txq[0].f[47] == 168 &&
+	      txq[0].f[48] == 4 && txq[0].f[49] == 1);
+	CHECK(memcmp(txq[0].f + 50, STA_A, 6) == 0);
+	CHECK(txq[0].f[56] == 192 && txq[0].f[57] == 168 &&
+	      txq[0].f[58] == 4 && txq[0].f[59] == 10);
+
+	memset(ip, 0, sizeof(ip));
+	ip[0] = 0x45;
+	ip[2] = 0; ip[3] = 32;
+	ip[8] = 64; ip[9] = 1;
+	ip[12] = 192; ip[13] = 168; ip[14] = 4; ip[15] = 10;
+	ip[16] = 192; ip[17] = 168; ip[18] = 4; ip[19] = 1;
+	ip[20] = 8; ip[21] = 0;
+	ip[24] = 0x12; ip[25] = 0x34; ip[26] = 0; ip[27] = 1;
+	ip[28] = 0xde; ip[29] = 0xad; ip[30] = 0xbe; ip[31] = 0xef;
+	send_data(STA_A, AP_MAC, 0, 0x01, ip, 32, 0x0800);
+	CHECK(ntx == 2 && host_count == 0);
+	CHECK(txq[1].f[0] == 0x08 && memcmp(txq[1].f + 4, STA_A, 6) == 0);
+	CHECK(txq[1].f[30] == 0x08 && txq[1].f[31] == 0x00);
+	CHECK(txq[1].f[32] == 0x45 && txq[1].f[32 + 9] == 1);
+	CHECK(txq[1].f[32 + 12] == 192 && txq[1].f[32 + 15] == 1);
+	CHECK(txq[1].f[32 + 16] == 192 && txq[1].f[32 + 19] == 10);
+	CHECK(txq[1].f[32 + 20] == 0 && txq[1].f[32 + 21] == 0);
+	CHECK(txq[1].f[32 + 24] == 0x12 && txq[1].f[32 + 25] == 0x34);
+	CHECK(txq[1].f[32 + 26] == 0 && txq[1].f[32 + 27] == 1);
+	CHECK(memcmp(txq[1].f + 32 + 28, ip + 28, 4) == 0);
+	/* IP header checksum must verify to zero. */
+	{
+		unsigned int sum = 0;
+
+		for (i = 0; i < 20; i += 2)
+			sum += ((unsigned int)txq[1].f[32 + i] << 8) |
+			       txq[1].f[32 + i + 1];
+		while (sum >> 16)
+			sum = (sum & 0xffff) + (sum >> 16);
+		CHECK((sum & 0xffff) == 0xffff);
+	}
+}
+
 static const unsigned char *find_ie(const unsigned char *p, unsigned int len,
 				    unsigned char id, unsigned char *l)
 {
@@ -957,6 +1018,7 @@ int main(void)
 	test_disconnect_and_table();
 	test_status_layout();
 	test_dhcp_server();
+	test_gateway_arp_icmp();
 	test_power_save();
 	test_dtim_group();
 	test_timeout();
