@@ -22,7 +22,8 @@ EasyBox 904 xDSL) і нового драйвера для неї.
   частоти, потужність і LNA з EEPROM, `TX_BAND_CFG`/`TX_PIN_CFG`,
   повідомлення `WIFI_CHANNEL` і команда `inicctl channel <n>`;
 - мінімальний драйвер `inic_dbg`: транспорт кадрів EtherType `0x88B5`,
-  `/dev/inic_dbg` і завантажувач прошивки через Boot ROM (RACFG, EtherType
+  `/dev/inic_dbg`, Ethernet-інтерфейс `inicsta0` для STA на одному радіо
+  (`sta_ifname`, `sta_radio`, `sta_mac`) і завантажувач прошивки через Boot ROM (RACFG, EtherType
   `0xFFFF`, скидання iNIC через GPIO 533);
 - MIPS-прошивка з точкою входу `0x80001000` (`firmware/arch/mips`,
   `firmware/src/main.c`).

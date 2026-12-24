@@ -2,11 +2,11 @@
 /*
  * Minimal host driver for the open iNIC firmware.
  *
- * It only provides the transport for the debug protocol:
+ * It provides the transport for the debug protocol:
  *   - injects frames with EtherType INIC_ETHERTYPE on a master netdevice
  *   - receives frames from the adapter and queues them for /dev/inic_dbg
- *
- * WiFi functionality is not implemented here yet.
+ *   - optionally exposes a station Ethernet netdevice (inicsta0) that
+ *     sends/receives INIC_MSG_STA_DATA frames for one radio.
  */
 
 #include <linux/module.h>
@@ -28,6 +28,7 @@
 #include <linux/file.h>
 #include <linux/slab.h>
 #include <linux/jiffies.h>
+#include <linux/workqueue.h>
 #include <net/net_namespace.h>
 
 #include "inic_proto.h"
@@ -63,6 +64,24 @@ static atomic_t rx_frames = ATOMIC_INIT(0);
 static atomic_t rx_dropped = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(rx_wait);
 static struct sk_buff_head rx_queue;
+
+/* Optional Ethernet netdevice that sends/receives STA_DATA frames. */
+static char *sta_ifname = "inicsta0";
+module_param(sta_ifname, charp, 0444);
+MODULE_PARM_DESC(sta_ifname, "Station Ethernet netdevice name");
+
+static int sta_radio;
+module_param(sta_radio, int, 0444);
+MODULE_PARM_DESC(sta_radio, "Station radio number (0 or 1)");
+
+static char *sta_mac;
+module_param(sta_mac, charp, 0444);
+MODULE_PARM_DESC(sta_mac, "Station MAC address (default: learn from RX)");
+
+static struct net_device *sta_dev;
+static struct sk_buff_head sta_txq;
+static struct work_struct sta_tx_work;
+static bool sta_mac_set;
 
 /*
  * Synchronous request/response slot. When internal requests are active,
@@ -131,6 +150,164 @@ static int inic_send_msg(inic_u8 type, inic_u16 flags, inic_u32 seq,
 		/* dev_queue_xmit consumes the skb. */
 		return -EIO;
 	}
+	return 0;
+}
+
+static int inic_hexval(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+static int inic_parse_mac(const char *s, u8 out[6])
+{
+	int i;
+
+	for (i = 0; i < 6; i++) {
+		int hi, lo;
+
+		if (!s || !s[0] || !s[1])
+			return -1;
+		hi = inic_hexval(s[0]);
+		lo = inic_hexval(s[1]);
+		if (hi < 0 || lo < 0)
+			return -1;
+		out[i] = (u8)((hi << 4) | lo);
+		s += 2;
+		if (i < 5) {
+			if (*s != ':' && *s != '-')
+				return -1;
+			s++;
+		}
+	}
+	return *s ? -1 : 0;
+}
+
+static void sta_deliver_rx(const u8 *eth, u32 len)
+{
+	struct sk_buff *skb;
+
+	if (!sta_dev || !netif_running(sta_dev) || len < ETH_HLEN ||
+	    len > INIC_AP_DATA_MAX)
+		return;
+	if (!sta_mac_set) {
+		ether_addr_copy(sta_dev->dev_addr, eth);
+		sta_mac_set = true;
+	}
+	/* Do not feed back frames that the AP echoed from our own TX. */
+	if (ether_addr_equal(eth + ETH_ALEN, sta_dev->dev_addr))
+		return;
+	skb = alloc_skb(len, GFP_ATOMIC);
+	if (!skb)
+		return;
+	memcpy(skb_put(skb, len), eth, len);
+	skb->dev = sta_dev;
+	skb->protocol = eth_type_trans(skb, sta_dev);
+	sta_dev->stats.rx_packets++;
+	sta_dev->stats.rx_bytes += len;
+	netif_rx(skb);
+}
+
+static void sta_tx_work_func(struct work_struct *work)
+{
+	struct sk_buff *skb;
+
+	(void)work;
+	while ((skb = skb_dequeue(&sta_txq))) {
+		u32 len = skb->len;
+		u8 *buf = NULL;
+
+		if (len >= ETH_HLEN && len <= INIC_MAX_PAYLOAD - 4) {
+			buf = kmalloc(4 + len, GFP_KERNEL);
+			if (buf) {
+				inic_put_le32(buf, (u32)sta_radio);
+				memcpy(buf + 4, skb->data, len);
+				if (inic_send_msg(INIC_MSG_STA_DATA, INIC_F_REQ,
+						  (u32)atomic_inc_return(&tx_seq),
+						  buf, 4 + len) == 0) {
+					if (sta_dev) {
+						sta_dev->stats.tx_packets++;
+						sta_dev->stats.tx_bytes += len;
+					}
+				} else if (sta_dev) {
+					sta_dev->stats.tx_dropped++;
+				}
+				kfree(buf);
+			}
+		}
+		dev_kfree_skb(skb);
+	}
+}
+
+static netdev_tx_t sta_start_xmit(struct sk_buff *skb, struct net_device *dev)
+{
+	(void)dev;
+	if (skb->len < ETH_HLEN || skb->len > INIC_MAX_PAYLOAD - 4) {
+		dev->stats.tx_dropped++;
+		dev_kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
+	skb_queue_tail(&sta_txq, skb);
+	schedule_work(&sta_tx_work);
+	return NETDEV_TX_OK;
+}
+
+static int sta_net_open(struct net_device *dev)
+{
+	netif_start_queue(dev);
+	return 0;
+}
+
+static int sta_net_stop(struct net_device *dev)
+{
+	netif_stop_queue(dev);
+	return 0;
+}
+
+static const struct net_device_ops sta_netdev_ops = {
+	.ndo_open = sta_net_open,
+	.ndo_stop = sta_net_stop,
+	.ndo_start_xmit = sta_start_xmit,
+};
+
+static void sta_netdev_setup(struct net_device *dev)
+{
+	ether_setup(dev);
+	dev->netdev_ops = &sta_netdev_ops;
+}
+
+static int sta_netdev_init(void)
+{
+	struct net_device *dev;
+	int rc;
+
+	dev = alloc_netdev(0, sta_ifname, NET_NAME_UNKNOWN, sta_netdev_setup);
+	if (!dev)
+		return -ENOMEM;
+	if (sta_mac) {
+		if (inic_parse_mac(sta_mac, dev->dev_addr) != 0) {
+			pr_err("%s: bad sta_mac %s\n", DRV_NAME, sta_mac);
+			free_netdev(dev);
+			return -EINVAL;
+		}
+		sta_mac_set = true;
+	} else {
+		eth_hw_addr_random(dev);
+	}
+	strscpy(dev->name, sta_ifname, IFNAMSIZ);
+	rc = register_netdev(dev);
+	if (rc) {
+		free_netdev(dev);
+		return rc;
+	}
+	sta_dev = dev;
+	pr_info("%s: station netdev %s (radio %d)\n",
+		DRV_NAME, dev->name, sta_radio);
 	return 0;
 }
 
@@ -252,6 +429,13 @@ static int inic_rx(struct sk_buff *skb, struct net_device *dev,
 	pr_debug("%s: rx type=%u flags=0x%04x seq=%u len=%u\n",
 		 DRV_NAME, type, flags, seq, plen);
 	pr_debug("%s: rx payload len=%u\n", DRV_NAME, plen);
+
+	/* Unsolicited STA_DATA carries one Ethernet frame plus a radio word. */
+	if (sta_dev && type == INIC_MSG_STA_DATA && (flags & INIC_F_RSP) &&
+	    seq == 0 && plen >= 4 + ETH_HLEN &&
+	    inic_get_le32(p + sizeof(struct inic_frame_hdr)) == (u32)sta_radio) {
+		sta_deliver_rx(p + sizeof(struct inic_frame_hdr) + 4, plen - 4);
+	}
 
 	copy = alloc_skb(total, GFP_ATOMIC);
 	if (!copy) {
@@ -879,6 +1063,12 @@ static int inic_upload_eeprom(void)
 
 static void inic_fail_cleanup(void)
 {
+	if (sta_dev) {
+		unregister_netdev(sta_dev);
+		sta_dev = NULL;
+	}
+	cancel_work_sync(&sta_tx_work);
+	skb_queue_purge(&sta_txq);
 	misc_deregister(&inic_misc);
 	dev_remove_pack(&inic_boot_ptype);
 	dev_remove_pack(&inic_ptype);
@@ -897,6 +1087,8 @@ static int __init inic_dbg_init(void)
 	int rc;
 
 	skb_queue_head_init(&rx_queue);
+	skb_queue_head_init(&sta_txq);
+	INIT_WORK(&sta_tx_work, sta_tx_work_func);
 
 	inic_dev = dev_get_by_name(&init_net, ifname);
 	if (!inic_dev) {
@@ -926,6 +1118,12 @@ static int __init inic_dbg_init(void)
 	pr_info("%s: loaded on %s, ethertype 0x%04x\n",
 		DRV_NAME, inic_dev->name, INIC_ETHERTYPE);
 
+	rc = sta_netdev_init();
+	if (rc) {
+		pr_err("%s: station netdev failed: %d\n", DRV_NAME, rc);
+		inic_fail_cleanup();
+		return rc;
+	}
 	rc = inic_upload_firmware();
 	if (rc) {
 		pr_err("%s: firmware upload failed: %d\n", DRV_NAME, rc);
@@ -949,6 +1147,12 @@ static int __init inic_dbg_init(void)
 
 static void __exit inic_dbg_exit(void)
 {
+	if (sta_dev) {
+		unregister_netdev(sta_dev);
+		sta_dev = NULL;
+	}
+	cancel_work_sync(&sta_tx_work);
+	skb_queue_purge(&sta_txq);
 	misc_deregister(&inic_misc);
 	dev_remove_pack(&inic_boot_ptype);
 	dev_remove_pack(&inic_ptype);
