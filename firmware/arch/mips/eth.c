@@ -169,9 +169,14 @@ void inic_arch_init(void)
 	fe_wr(FE_GDMA1_MAC_ADRL, v);
 	fe_wr(FE_GDMA2_MAC_ADRL, v);
 
-	/* Route everything to the CPU (no switch), disable jumbo frames. */
+	/*
+	 * Route everything to the CPU (no switch). Enable jumbo frames so
+	 * protocol frames up to INIC_MAX_PAYLOAD fit: bit 19 JMB_EN, bits
+	 * 31:28 JMB_LEN = 2 (2048-byte RX buffers).
+	 */
 	v = fe_rd(FE_GDMA1_FWD_CFG);
-	v &= ~(0x0000ffffu | (1u << 19));
+	v &= ~0x0000ffffu;
+	v = (v & ~0xf0000000u) | (2u << 28) | (1u << 19);
 	fe_wr(FE_GDMA1_FWD_CFG, v);
 	fe_wr(FE_GDMA2_FWD_CFG, fe_rd(FE_GDMA2_FWD_CFG) & ~0x0000ffffu);
 	/* No checksum offload. */

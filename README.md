@@ -17,7 +17,7 @@ EasyBox 904 xDSL) і нового драйвера для неї.
   mainline `rt2800soc`/`rt2800lib`: повна таблиця `rt2800_init_registers`
   (`firmware/src/rt2800_regs.h`), BBP/RFCSR, повідомлення `WIFI_INIT`
   і команда `inicctl wifi-init`;
-- вибір каналу RF3853 (20 МГц, HT40 вимкнено) за `rt2800_config_channel_rf3853`:
+- вибір каналу RF3853 (20/40 МГц, HT40 для AP прапорцями `ht40`/`ht40-`) за `rt2800_config_channel_rf3853`:
   таблиця `rf_vals_3853`, BBP-налаштування RT3883, попередня калібровка
   частоти, потужність і LNA з EEPROM, `TX_BAND_CFG`/`TX_PIN_CFG`,
   повідомлення `WIFI_CHANNEL` і команда `inicctl channel <n>`;
@@ -37,7 +37,8 @@ EasyBox 904 xDSL) і нового драйвера для неї.
   ANonce/GTK, софтове шифрування в `crypto.c`), повідомлення
   `AP_START`/`AP_STOP`/`AP_STATUS`/`AP_DATA`, команди `inicctl ap-*` і
   DHCP/ARP/ICMP для шлюзу 192.168.4.1.
-  Дивіться `docs/protocol.md`, розділ «Точка доступу». HT поки що немає.
+  Дивіться `docs/protocol.md`, розділ «Точка доступу». Підтримується HT40
+  (40 МГц, HT Capabilities/Operation, QoS Data, HT MCS7); HT20/VHT немає.
   На EasyBox перевірено AP на 5 ГГц (відкрита мережа, power save, DTIM)
   і на 2.4 ГГц на OpenWrt 25.12 з нашим драйвером: WPA2-PSK/CCMP з
   ноутбуком (Intel 7265) — handshake, DHCP 192.168.4.10, ping 10/10;
@@ -45,6 +46,10 @@ EasyBox 904 xDSL) і нового драйвера для неї.
   WPA3-Personal (SAE + PMF, `wpa3` у `inicctl ap-start`) на 5 ГГц
   (канал 36, `rekey 10`) з тим самим ноутбуком — SAE, 4-way, DHCP
   192.168.4.10, ping 10/10, rekey з новим IGTK кожні 10 с.
+  HT40 перевірено на 2.4 ГГц (`ht40`/`ht40-`, канал 6, WPA2) і на 5 ГГц
+  (`ht40`, канал 36, WPA3): швидкість 135 Мбіт/с, DHCP, ping 10/10,
+  `dropped: 0`; broadcast від станції (QoS Data з No-Ack) у WPA2 HT40
+  проходить без втрат.
 - мінімальний 802.11 клієнт (STA) (`firmware/src/sta.c`): Open System
   auth, асоціація, дані ToDS/FromDS, відкрита мережа або WPA2-PSK (CCMP) з
   софтовим handshake і шифруванням (`firmware/src/crypto.c`); повідомлення

@@ -155,8 +155,8 @@ struct inic_wifi_channel_rsp {
 };
 ```
 
-`WIFI_CHANNEL` виконує налаштування каналу RF3853 для 20 МГц (HT40 вимкнено)
-за послідовністю mainline `rt2800_config_channel_rf3853`:
+`WIFI_CHANNEL` виконує налаштування каналу RF3853 (20 МГц; `ht40`/`ht40-` —
+40 МГц) за послідовністю mainline `rt2800_config_channel_rf3853`:
 таблиця `rf_vals_3853` (RFCSR8 = `rf1`, RFCSR9 = `rf3`), BBP-коригування
 RT3883 (66/69/70/73/62/63/64), RFCSR 1/6/8/9/11/12/13/30/31/32/34/36/39/44/45
 /49/50/51/52/53/54/55/57, попередня калібровка частоти
@@ -196,7 +196,7 @@ RT3883 (66/69/70/73/62/63/64), RFCSR 1/6/8/9/11/12/13/30/31/32/34/36/39/44/45
 struct inic_ap_start_req {      /* всі поля little-endian */
     u32 channel;                /* 1..14 (2.4 ГГц) або 36.. (5 ГГц) */
     u32 beacon_int;             /* TU по 1024 мкс; 0 = 100; 20..1000 */
-    u32 flags;                  /* INIC_AP_F_HIDDEN = 1, INIC_AP_F_WPA3 = 2 */
+    u32 flags;                  /* INIC_AP_F_HIDDEN = 1, WPA3 = 2, HT40 = 4, HT40_MINUS = 8 */
     u32 ssid_len;               /* 1..32 */
     u8  ssid[32];
     u32 radio;                  /* 0 = radio0, 1 = radio1, 0xffffffff = авто */
@@ -237,6 +237,9 @@ struct inic_ap_sta_info { u8 mac[6]; u16 aid; u32 state; u32 rx_frames; u32 tx_f
 перемикає AP на WPA3-Personal (SAE + обов'язковий PMF, CCMP); пароль тоді
 обов'язковий. Необов'язкове поле `rekey_sec` (124-байтовий запит) задає
 період групового rekey у секундах (0 = 3600, максимум 86400).
+Прапорці `INIC_AP_F_HT40`/`INIC_AP_F_HT40_MINUS` (`ht40`/`ht40-` у `inicctl`)
+вмикають 40 МГц (додатковий канал +4 або −4): HT Capabilities/Operation IE,
+QoS Data і HT MCS7 для даних.
 
 Порядок запуску: `EEPROM` (MAC) -> `WIFI_INIT` -> `AP_START`. `AP_START` сам
 викликає вибір каналу. Поки AP запущена, прошивка сама вичитує кільце RX, тож
@@ -249,6 +252,7 @@ inicctl ap-start 36 mynet hidden 200  # 5 ГГц (radio0), прихований 
 inicctl ap-start 6 mynet pass secret123  # WPA2-PSK/CCMP, пароль 8..63 байти
 inicctl ap-start 6 mynet pass secret123 rekey 300  # груповий rekey кожні 300 с
 inicctl ap-start 36 mynet wpa3 pass secret123 radio0 rekey 300  # WPA3-Personal (SAE)
+inicctl ap-start 6 mynet pass secret123 ht40  # WPA2-PSK, HT40 (додатковий канал +4)
 inicctl ap-status                   # AP, яку запустили останньою
 inicctl ap-status radio0            # явно 5 ГГц
 inicctl ap-data radio1 <hex_eth_frame>  # Ethernet-кадр у повітря через 2.4 ГГц
@@ -296,6 +300,8 @@ inicctl ap-stop                     # зупинити обидві AP
   EasyBox (OpenWrt 25.12, RT5392L, канал 6) з ноутбуком Intel 7265:
   handshake завершився (`wpa`=1, `eapol_tx`=2, `eapol_rx`=2), станція
   отримала 192.168.4.10/24 через DHCP, ping на 192.168.4.1 — 10/10.
+  Те саме перевірено для HT40 (`ht40` і `ht40-`): 135 Мбіт/с, ping 10/10,
+  broadcast від станції (QoS Data, No-Ack) приймається без втрат.
 - WPA3-Personal (SAE + PMF): beacon/probe/assoc несуть RSN IE з AKM SAE
   (00-0f-ac:8) і MFPC+MFPR; open-автентифікація заборонена. AP приймає
   SAE commit (група 19) і відповідає своїм commit, повторний commit з тими
@@ -308,7 +314,8 @@ inicctl ap-stop                     # зупинити обидві AP
   Перевірено на EasyBox (radio0, канал 36, `rekey 10`) з ноутбуком Intel
   7265 і wpa_supplicant 2.10 (NetworkManager): SAE, 4-way handshake,
   DHCP 192.168.4.10/24, ping на 192.168.4.1 — 10/10, group rekey кожні
-  10 с з новим IGTK без розриву з'єднання.
+  10 с з новим IGTK без розриву з'єднання. Для HT40 на 5 ГГц (канал 36) —
+  так само: SAE, DHCP, ping 10/10, `dropped: 0`.
 - Груповий rekey (`rekey_sec`, за замовчуванням 3600 с): `inic_ap_tick`
   генерує новий GTK, перемикає key id 1<->2, скидає `gtk_tx_pn` і
   збільшує `gtk_replay` (починається вище за pairwise replay counter, бо
@@ -338,14 +345,15 @@ inicctl ap-stop                     # зупинити обидві AP
   SA Query, WEP, TKIP, WPA, 802.1X/EAP не підтримуються. Для WPA2 PMK
   рахується при `AP_START` (4096 ітерацій PBKDF2). Пул ентропії
   програмний (див. вище), не CSPRNG.
-- Лише legacy-швидкості (802.11b/g/a), без HT/VHT. Немає адаптації швидкості:
-  unicast іде на OFDM 12 Мбіт/с (або CCK 11 Мбіт/с для станцій без OFDM), а
-  broadcast на найнижчій обов'язковій.
+- Швидкості: legacy 802.11b/g/a (unicast OFDM 12 Мбіт/с або CCK 11 Мбіт/с
+  для станцій без OFDM, broadcast на найнижчій обов'язковій), а для HT40
+  unicast — HT MCS7 (135 Мбіт/с). Немає адаптації швидкості, HT20, VHT,
+  A-MPDU/AMSDU і Block ACK.
 - Power save: TIM має DTIM period = 1 (кожен beacon — DTIM), до 3 байтів
   bitmap (AID 1..16); черга group-кадрів одна на BSS і не більша за 4 кадри.
 - Таймаут неактивності фіксований (300 с); станція зникає ще після
   deauth/disassoc, повторної автентифікації або `AP_STOP`.
-- Одна мережа (один BSSID), HT40 вимкнено.
+- Одна мережа (один BSSID); HT40 вмикається прапорцями `AP_START`.
 
 ## Клієнт (STA)
 
@@ -518,7 +526,9 @@ cat /dev/inic_dbg
 передаються в Ethernet-кадрі EtherType `0x88B5`; заголовок `inic_frame_hdr`
 іде одразу після 14-байтного Ethernet-заголовка. Щоб кадри з `INIC_MAX_PAYLOAD`
 1536 проходили без фрагментації, драйвер `inic_dbg` піднімає MTU інтерфейсу
-`wlan` до 1600.
+`wlan` до 1600, а прошивка вмикає jumbo-кадри Frame Engine
+(`FE_GDMA1_FWD_CFG`: `JMB_EN` = біт 19, `JMB_LEN` = біти 31:28 = 2, буфери
+2048 байт); без цього кадри понад 1514 байт від хоста не приймалися.
 
 Boot ROM спілкується окремим EtherType `0xFFFF` (RACFG). Драйвер `inic_dbg`
 скидає iNIC через GPIO, чекає `BOOT_NOTIFY`, заливає Boot ROM-образ
