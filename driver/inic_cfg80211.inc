@@ -1118,6 +1118,8 @@ static void inic_cfg_sta_status(struct inic_phy *phy, const u8 *rsp,
 						phy->connect_req_ie_len,
 						NULL, 0, WLAN_STATUS_SUCCESS,
 						GFP_KERNEL);
+			cfg80211_port_authorized(dev, bssid, NULL, 0,
+						 GFP_KERNEL);
 		} else if (!running) {
 			phy->sta_connecting = false;
 			netif_carrier_off(dev);
