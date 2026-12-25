@@ -25,6 +25,8 @@ struct inic_phy {
 	bool radio_ready;
 	bool ap_running;
 	u32 ap_channel;
+	u32 ap_width;
+	u32 ap_center1;
 	bool sta_connecting;
 	bool sta_connected;
 	unsigned long connect_deadline;
@@ -600,6 +602,10 @@ static int inic_cfg_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	}
 	phy->ap_running = true;
 	phy->ap_channel = chan;
+	phy->ap_width = settings->chandef.width;
+	phy->ap_center1 = settings->chandef.center_freq1 ?
+			  settings->chandef.center_freq1 :
+			  settings->chandef.chan->center_freq;
 	phy->ap_nsta = 0;
 	netif_carrier_on(dev);
 	queue_delayed_work(system_wq, &phy->poll_work, msecs_to_jiffies(100));
@@ -839,8 +845,13 @@ static int inic_cfg_get_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
 			ieee80211_channel_to_frequency(ch, band));
 	if (!chandef->chan)
 		return -ENODATA;
-	chandef->width = NL80211_CHAN_WIDTH_20;
-	chandef->center_freq1 = chandef->chan->center_freq;
+	if (phy->ap_running && phy->ap_channel == ch) {
+		chandef->width = phy->ap_width;
+		chandef->center_freq1 = phy->ap_center1;
+	} else {
+		chandef->width = NL80211_CHAN_WIDTH_20;
+		chandef->center_freq1 = chandef->chan->center_freq;
+	}
 	return 0;
 }
 
