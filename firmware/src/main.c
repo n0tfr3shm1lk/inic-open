@@ -4,6 +4,7 @@
 #include "wifi.h"
 #include "ap.h"
 #include "sta.h"
+#include "scan.h"
 #include "util.h"
 
 #ifndef INIC_FW_NAME
@@ -59,6 +60,7 @@ struct ap_port {
 
 static struct ap_port g_port[2];
 static struct inic_sta g_sta[2];
+static struct inic_scan g_scan[2];
 static struct inic_proto *g_proto;
 static int g_ap_cur = -1; /* port started last: the default for AP_* */
 static int g_sta_cur = -1; /* station started last: the default for STA_* */
@@ -194,6 +196,102 @@ static const struct inic_sta_ops sta_ops##N = {				\
 STA_PORT_OPS(0)
 STA_PORT_OPS(1)
 
+static void scan_port_result(int n, inic_u32 ch, const inic_u8 *frame,
+			     inic_u32 len)
+{
+	unsigned char buf[INIC_MAX_PAYLOAD];
+	inic_u32 nlen = 8u + len;
+
+	if (!g_proto || len > 1500u || nlen > sizeof(buf))
+		return;
+	inic_put_le32(buf, (inic_u32)n);
+	inic_put_le32(buf + 4, ch);
+	inic_memcpy(buf + 8, frame, len);
+	inic_proto_send(g_proto, INIC_MSG_STA_SCAN_RESULT, INIC_F_RSP, 0,
+			buf, nlen);
+}
+
+static void scan_port_done(int n, inic_s32 status)
+{
+	unsigned char buf[8];
+
+	if (!g_proto)
+		return;
+	inic_put_le32(buf, (inic_u32)n);
+	inic_put_le32(buf + 4, (inic_u32)status);
+	inic_proto_send(g_proto, INIC_MSG_STA_SCAN_DONE, INIC_F_RSP, 0, buf, 8);
+}
+
+#define SCAN_PORT_OPS(N)							\
+static int scan_chan##N(int ch)							\
+{ return ap_port_set_channel(N, ch, INIC_WIFI_WIDTH_20); }		\
+static int scan_tx##N(const inic_u8 *f, inic_u32 l, inic_u32 r, inic_u32 fl)	\
+{ return ap_port_tx(N, f, l, r, fl); }					\
+static void scan_res##N(inic_u32 c, const inic_u8 *f, inic_u32 l)		\
+{ scan_port_result(N, c, f, l); }					\
+static void scan_done##N(inic_s32 st) { scan_port_done(N, st); }		\
+static const struct inic_scan_ops scan_ops##N = {			\
+	.set_channel = scan_chan##N,					\
+	.tx = scan_tx##N,						\
+	.result = scan_res##N,					\
+	.done = scan_done##N,						\
+};
+
+SCAN_PORT_OPS(0)
+SCAN_PORT_OPS(1)
+
+static int scan_glue_start(int radio, inic_u32 dwell_ms, const inic_u8 *ssid,
+			   inic_u32 ssid_len, const inic_u8 *channels,
+			   inic_u32 n_channels)
+{
+	struct ap_port *p;
+	inic_u8 mac[6];
+	int n = radio;
+
+	if (n != 0 && n != 1)
+		return -2;
+	p = &g_port[n];
+	if (p->ap.running || g_sta[n].running)
+		return -3;
+	if (g_scan[n].running)
+		inic_scan_stop(&g_scan[n], -2);
+	if (p->radio == 1) {
+		if (inic_wifi53_init())
+			return -5;
+		if (inic_wifi53_get_mac(mac))
+			return -5;
+		inic_wifi53_tsf_start();
+	} else {
+		if (inic_wifi_get_mac(mac))
+			return -5;
+		inic_wifi_tsf_start();
+	}
+	p->time_us = 0;
+	p->tsf_last = (p->radio == 1) ? inic_wifi53_tsf() : inic_wifi_tsf();
+	p->tbtt_seen = 0;
+	if (p->radio == 1)
+		inic_scan_init(&g_scan[n], &scan_ops1, mac);
+	else
+		inic_scan_init(&g_scan[n], &scan_ops0, mac);
+	return inic_scan_start(&g_scan[n], channels, n_channels, dwell_ms,
+				ssid, ssid_len, 0);
+}
+
+static int scan_glue_stop(int radio)
+{
+	int n;
+
+	if (radio < 0) {
+		for (n = 0; n < 2; n++)
+			inic_scan_stop(&g_scan[n], -2);
+		return 0;
+	}
+	if (radio > 1)
+		return -2;
+	inic_scan_stop(&g_scan[radio], -2);
+	return 0;
+}
+
 static int ap_glue_start(int radio, inic_u32 channel, inic_u32 beacon_int,
 			 inic_u32 flags, const inic_u8 *ssid,
 			 inic_u32 ssid_len, const inic_u8 *pass,
@@ -210,6 +308,8 @@ static int ap_glue_start(int radio, inic_u32 channel, inic_u32 beacon_int,
 	if (n == 1 && (channel < 1 || channel > 14))
 		return -2;
 	p = &g_port[n];
+	if (g_scan[n].running)
+		inic_scan_stop(&g_scan[n], -2);
 	inic_ap_stop(&p->ap);
 	/* The AP and the station share the radio and its RX ring. */
 	inic_sta_stop(&g_sta[n]);
@@ -225,8 +325,12 @@ static int ap_glue_start(int radio, inic_u32 channel, inic_u32 beacon_int,
 			return -5;
 	}
 	inic_ap_init(&p->ap, (p->radio == 1) ? &ap_ops1 : &ap_ops0, mac);
-	if (inic_ap_set_pass(&p->ap, pass, pass_len))
+	if (flags & INIC_AP_F_PMK) {
+		if (inic_ap_set_pmk(&p->ap, pass, pass_len))
+			return -2;
+	} else if (inic_ap_set_pass(&p->ap, pass, pass_len)) {
 		return -2;
+	}
 	if (inic_ap_set_rekey(&p->ap, rekey_sec))
 		return -2;
 	rc = inic_ap_start(&p->ap, channel, beacon_int, flags, ssid, ssid_len,
@@ -282,7 +386,7 @@ static int ap_glue_tx_eth(int radio, const inic_u8 *eth, inic_u32 len)
 
 static int sta_glue_start(int radio, inic_u32 channel, const inic_u8 *ssid,
 			  inic_u32 ssid_len, const inic_u8 *pass,
-			  inic_u32 pass_len, inic_u8 bssid[6])
+			  inic_u32 pass_len, inic_u32 flags, inic_u8 bssid[6])
 {
 	struct ap_port *p;
 	struct inic_sta *st;
@@ -295,6 +399,8 @@ static int sta_glue_start(int radio, inic_u32 channel, const inic_u8 *ssid,
 	if (n == 1 && (channel < 1 || channel > 14))
 		return -2;
 	p = &g_port[n];
+	if (g_scan[n].running)
+		inic_scan_stop(&g_scan[n], -2);
 	/* Stop the AP on this radio: station and AP share the RX ring. */
 	inic_ap_stop(&p->ap);
 	if (g_ap_cur == n)
@@ -311,8 +417,12 @@ static int sta_glue_start(int radio, inic_u32 channel, const inic_u8 *ssid,
 			return -5;
 	}
 	inic_sta_init(st, (p->radio == 1) ? &sta_ops1 : &sta_ops0, mac);
-	if (inic_sta_set_pass(st, pass, pass_len))
+	if (flags & INIC_STA_F_PMK) {
+		if (inic_sta_set_pmk(st, pass, pass_len))
+			return -2;
+	} else if (inic_sta_set_pass(st, pass, pass_len)) {
 		return -2;
+	}
 	inic_sta_set_dhcp(st, 1);
 	if (p->radio == 1)
 		inic_wifi53_tsf_start();
@@ -387,6 +497,21 @@ static void ap_poll(void)
 		struct ap_port *p = &g_port[n];
 		struct inic_sta *st = &g_sta[n];
 
+		if (g_scan[n].running) {
+			inic_scan_tick(&g_scan[n], ap_port_time_us(p));
+			for (budget = 0; budget < 16; budget++) {
+				int rc = (p->radio == 1) ?
+					inic_wifi53_rx(&rsp, p->rx_buf,
+						       sizeof(p->rx_buf)) :
+					inic_wifi_rx(&rsp, p->rx_buf,
+						     sizeof(p->rx_buf));
+
+				if (rc || rsp.status)
+					break;
+				inic_scan_rx(&g_scan[n], p->rx_buf, rsp.len);
+			}
+			continue;
+		}
 		if (!p->ap.running && st->running) {
 			inic_sta_tick(st, ap_port_time_us(p));
 			for (budget = 0; budget < 8; budget++) {
@@ -494,6 +619,8 @@ int main(void)
 		proto.sta_stop = sta_glue_stop;
 		proto.sta_status = sta_glue_status;
 		proto.sta_tx_eth = sta_glue_tx_eth;
+		proto.scan_start = scan_glue_start;
+		proto.scan_stop = scan_glue_stop;
 	}
 	inic_proto_log(&proto, INIC_FW_NAME " firmware started\n");
 

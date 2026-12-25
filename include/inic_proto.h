@@ -47,6 +47,10 @@ enum inic_msg_type {
 	INIC_MSG_STA_STOP   = 23,
 	INIC_MSG_STA_STATUS = 24,
 	INIC_MSG_STA_DATA   = 25,
+	INIC_MSG_STA_SCAN   = 26,
+	INIC_MSG_STA_SCAN_STOP = 27,
+	INIC_MSG_STA_SCAN_RESULT = 28,
+	INIC_MSG_STA_SCAN_DONE = 29,
 };
 
 #define INIC_F_REQ   0x0001
@@ -255,6 +259,7 @@ struct inic_wifi_channel_rsp {
 #define INIC_AP_F_WPA3      0x00000002u /* WPA3-Personal (SAE + PMF), needs pass */
 #define INIC_AP_F_HT40      0x00000004u /* 40 MHz, secondary channel above */
 #define INIC_AP_F_HT40_MINUS 0x00000008u /* 40 MHz, secondary channel below */
+#define INIC_AP_F_PMK       0x00000010u /* pass[0..31] carries the 32-byte PMK */
 #define INIC_AP_HT40_MASK   (INIC_AP_F_HT40 | INIC_AP_F_HT40_MINUS)
 
 /* Channel width values for WIFI_CHANNEL and the radio hooks. */
@@ -324,6 +329,34 @@ struct inic_ap_sta_info {
 #define INIC_STA_STATE_WPA       5u /* associated, WPA2 4-way handshake */
 
 #define INIC_STA_PASS_MAX        63u /* WPA2 passphrase: 8..63 bytes */
+#define INIC_STA_F_PMK           0x00000001u /* pass[0..31] carries the PMK */
+
+/*
+ * Scan on one radio (STA_SCAN / STA_SCAN_STOP). The firmware tunes through
+ * the channel list, sends probe requests (wildcard or the requested SSID)
+ * and reports every received beacon/probe response as an unsolicited
+ * STA_SCAN_RESULT RSP frame (seq 0, payload = u32 radio + u32 channel +
+ * 802.11 frame). It finishes with an unsolicited STA_SCAN_DONE frame
+ * (payload = u32 radio + s32 status; 0 = complete, <0 = aborted/error).
+ * Scanning needs an idle radio (no AP or STA running) and 20 MHz channels.
+ */
+#define INIC_SCAN_MAX_CH        32u
+#define INIC_SCAN_DWELL_DEFAULT_US 110000u
+#define INIC_SCAN_DWELL_MIN_MS  20u
+#define INIC_SCAN_DWELL_MAX_MS  500u
+
+struct inic_scan_start_req {
+	inic_u32 radio;      /* 0 or 1 (no auto) */
+	inic_u32 dwell_ms;   /* 0 = default (110 ms) */
+	inic_u32 ssid_len;   /* 0 = wildcard probe */
+	inic_u32 n_channels;
+	inic_u8  ssid[INIC_AP_MAX_SSID];
+	inic_u8  channels[INIC_SCAN_MAX_CH];
+} __packed;
+
+struct inic_scan_start_rsp {
+	inic_s32 status;
+} __packed;
 
 /* wpa_state in inic_sta_status_hdr */
 #define INIC_STA_WPA_OFF         0u /* open network */
@@ -346,6 +379,8 @@ struct inic_sta_start_req {
 	/* Optional WPA2-PSK extension; requests without it are open. */
 	inic_u32 pass_len; /* 0 = open network, else 8..63 */
 	inic_u8  pass[64];
+	/* Optional flags (appended; older hosts omit them). */
+	inic_u32 flags; /* INIC_STA_F_* */
 } __packed;
 
 struct inic_sta_start_rsp {

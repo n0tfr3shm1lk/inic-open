@@ -2032,6 +2032,7 @@ void inic_ap_init(struct inic_ap *ap, const struct inic_ap_ops *ops,
 
 int inic_ap_set_pass(struct inic_ap *ap, const inic_u8 *pass, inic_u32 len)
 {
+	ap->pmk_set = 0;
 	if (len == 0) {
 		ap->wpa = 0;
 		ap->wpa3 = 0;
@@ -2044,6 +2045,18 @@ int inic_ap_set_pass(struct inic_ap *ap, const inic_u8 *pass, inic_u32 len)
 	inic_memcpy(ap->pass, pass, len);
 	ap->pass_len = (inic_u8)len;
 	ap->wpa = 1;
+	return 0;
+}
+
+int inic_ap_set_pmk(struct inic_ap *ap, const inic_u8 *pmk, inic_u32 len)
+{
+	if (!pmk || len != 32)
+		return -2;
+	ap->wpa = 1;
+	ap->wpa3 = 0;
+	ap->pass_len = 0;
+	ap->pmk_set = 1;
+	inic_memcpy(ap->pmk, pmk, 32);
 	return 0;
 }
 
@@ -2148,6 +2161,8 @@ int inic_ap_start(struct inic_ap *ap, inic_u32 channel, inic_u32 beacon_int,
 	if ((flags & INIC_AP_F_WPA3) && !ap->wpa)
 		return -2;
 
+	if ((flags & INIC_AP_F_PMK) && (ap->wpa3 || !ap->pmk_set))
+		return -2;
 	if (flags & INIC_AP_F_HT40_MINUS)
 		width = INIC_WIFI_WIDTH_40_BELOW;
 	else if (flags & INIC_AP_F_HT40)
@@ -2180,7 +2195,7 @@ int inic_ap_start(struct inic_ap *ap, inic_u32 channel, inic_u32 beacon_int,
 	ap->gtk_replay[7] = 0x10;
 	ap->rekey_last_us = ap->now_us;
 	if (ap->wpa) {
-		if (!ap->wpa3)
+		if (!ap->wpa3 && !ap->pmk_set)
 			inic_pbkdf2_sha1(ap->pass, ap->pass_len, ap->ssid,
 					 ap->ssid_len, 4096, ap->pmk);
 		rng_seed(ap);

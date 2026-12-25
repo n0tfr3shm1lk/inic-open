@@ -214,6 +214,10 @@ struct inic_ap_status_hdr {     /* зміщення: 0 running, 4 channel, 8 bss
 struct inic_ap_sta_info { u8 mac[6]; u16 aid; u32 state; u32 rx_frames; u32 tx_frames; };
 ```
 
+`AP_START` з `INIC_AP_F_PMK` (0x10) приймає 32-байтовий PMK у полі `pass`
+(без пароля); `INIC_AP_F_WPA3` (0x02) приймає пароль SAE. Це використовує
+cfg80211/hostapd. `STA_START` з `INIC_STA_F_PMK` так само приймає PMK.
+
 Коди `status` для `AP_START`: `-2` неправильний параметр, `-3` канал
 відхилено радіо, `-4` не вдалося встановити beacon, `-5` у прошивку ще не
 завантажено EEPROM (звідти береться MAC/BSSID). `AP_DATA`: `-1` AP не запущена,
@@ -372,6 +376,10 @@ WPA2-PSK (CCMP, лише unicast/груповий прийом; див. нижч
 | `STA_STOP`   | 23 | `u32 radio` (порожній = усі) | порожня |
 | `STA_STATUS` | 24 | `u32 radio` (порожній = поточний) | `inic_sta_status_hdr` |
 | `STA_DATA`   | 25 | `u32 radio` + Ethernet-кадр у повітря | `s32 status` |
+| `STA_SCAN`   | 26 | `inic_scan_start_req` (80 байт) | `inic_scan_start_rsp` |
+| `STA_SCAN_STOP` | 27 | `u32 radio` | порожня |
+| `STA_SCAN_RESULT` | 28 | ні (unsolicited, `seq = 0`) | `u32 radio`, `u32 канал`, 802.11 кадр |
+| `STA_SCAN_DONE` | 29 | ні (unsolicited, `seq = 0`) | `u32 radio`, `s32 status` |
 
 ```c
 struct inic_sta_start_req {     /* всі поля little-endian */
@@ -379,7 +387,8 @@ struct inic_sta_start_req {     /* всі поля little-endian */
     u32 ssid_len;               /* 1..32 */
     u8  ssid[32];
     u32 radio;                  /* 0 = radio0, 1 = radio1, 0xffffffff = авто */
-    u32 pass_len;               /* 0 = відкрита мережа, інакше 8..63 */
+    u32 pass_len;               /* 0 = відкрита мережа; 8..63 = pass або 32 = PMK */
+    /* pass[64], flags (116-байтна форма): INIC_STA_F_PMK = 1 */
     u8  pass[64];               /* пароль WPA2-PSK; решта байтів нулі */
 };
 struct inic_sta_start_rsp { s32 status; u32 channel; u8 bssid[8]; };

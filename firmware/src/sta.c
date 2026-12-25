@@ -831,6 +831,7 @@ void inic_sta_set_dhcp(struct inic_sta *st, int enable)
 
 int inic_sta_set_pass(struct inic_sta *st, const inic_u8 *pass, inic_u32 len)
 {
+	st->pmk_set = 0;
 	if (len == 0) {
 		st->wpa = 0;
 		st->pass_len = 0;
@@ -842,6 +843,17 @@ int inic_sta_set_pass(struct inic_sta *st, const inic_u8 *pass, inic_u32 len)
 	inic_memcpy(st->pass, pass, len);
 	st->pass_len = (inic_u8)len;
 	st->wpa = 1;
+	return 0;
+}
+
+int inic_sta_set_pmk(struct inic_sta *st, const inic_u8 *pmk, inic_u32 len)
+{
+	if (!pmk || len != 32)
+		return -2;
+	st->wpa = 1;
+	st->pass_len = 0;
+	st->pmk_set = 1;
+	inic_memcpy(st->pmk, pmk, 32);
 	return 0;
 }
 
@@ -883,7 +895,7 @@ int inic_sta_start(struct inic_sta *st, inic_u32 channel, const inic_u8 *ssid,
 	inic_memset(st->rx_pn, 0, sizeof(st->rx_pn));
 	inic_memset(st->gtk, 0, sizeof(st->gtk));
 	st->gtk_len = 0;
-	if (st->wpa)
+	if (st->wpa && !st->pmk_set)
 		inic_pbkdf2_sha1(st->pass, st->pass_len, st->ssid,
 				 st->ssid_len, 4096, st->pmk);
 	if (st->ops.set_channel((int)channel))

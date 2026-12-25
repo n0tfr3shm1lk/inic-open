@@ -30,6 +30,11 @@
 #include <linux/jiffies.h>
 #include <linux/workqueue.h>
 #include <net/net_namespace.h>
+#include <linux/rtnetlink.h>
+#include <net/cfg80211.h>
+#include <linux/ieee80211.h>
+#include <linux/nl80211.h>
+#include <linux/ktime.h>
 
 #include "inic_proto.h"
 
@@ -55,6 +60,14 @@ MODULE_PARM_DESC(image, "Optional INICIMG1 second-stage image to load over the p
 static char *eeprom;
 module_param(eeprom, charp, 0444);
 MODULE_PARM_DESC(eeprom, "Optional 512-byte Wi-Fi EEPROM image to send to firmware");
+
+static char *eeprom2;
+module_param(eeprom2, charp, 0444);
+MODULE_PARM_DESC(eeprom2, "Optional 512-byte radio1 (RT5392) EEPROM image");
+
+static char *mcu2;
+module_param(mcu2, charp, 0444);
+MODULE_PARM_DESC(mcu2, "Optional 8192-byte radio1 (RT5392) MCU firmware image");
 
 static struct net_device *inic_dev;
 static int inic_dev_mtu_saved = -1;
@@ -102,6 +115,7 @@ struct inic_rsp_slot {
 };
 static struct inic_rsp_slot rsp_slot;
 static DEFINE_SPINLOCK(rsp_lock);
+static DEFINE_MUTEX(req_lock);
 static DECLARE_WAIT_QUEUE_HEAD(rsp_wait);
 
 static int inic_send_msg(inic_u8 type, inic_u16 flags, inic_u32 seq,
@@ -329,6 +343,7 @@ static int inic_request(u8 type, const void *req, u32 req_len,
 	long left;
 	int rc;
 
+	mutex_lock(&req_lock);
 	spin_lock_irqsave(&rsp_lock, irq);
 	rsp_slot.active = true;
 	rsp_slot.type = type;
@@ -357,6 +372,8 @@ static int inic_request(u8 type, const void *req, u32 req_len,
 				memcpy(rsp, rsp_slot.data, rsp_slot.len);
 			rc = 0;
 		} else {
+			pr_err("%s: request EIO type=%u seq=%u left=%ld\n",
+			       DRV_NAME, type, seq, left);
 			rc = -EIO;
 		}
 		spin_unlock_irqrestore(&rsp_lock, irq);
@@ -366,8 +383,16 @@ out:
 	rsp_slot.active = false;
 	rsp_slot.valid = false;
 	spin_unlock_irqrestore(&rsp_lock, irq);
+	mutex_unlock(&req_lock);
 	return rc;
 }
+
+static void inic_cfg_rx_msg(u8 type, const u8 *p, u32 plen, u16 flags, u32 seq);
+static int inic_cfg_init(void);
+static void inic_cfg_exit(void);
+static int inic_cfg_radio_init(int radio);
+static int inic_cfg_upload_eeprom2(void);
+static int inic_cfg_upload_mcu2(void);
 
 static int inic_rx(struct sk_buff *skb, struct net_device *dev,
 		   struct packet_type *pt, struct net_device *orig_dev)
@@ -445,6 +470,11 @@ static int inic_rx(struct sk_buff *skb, struct net_device *dev,
 	    inic_get_le32(p + sizeof(struct inic_frame_hdr)) == (u32)sta_radio) {
 		sta_deliver_rx(p + sizeof(struct inic_frame_hdr) + 4, plen - 4);
 	}
+	if (!(flags & INIC_F_REQ) && seq == 0 &&
+	    (type == INIC_MSG_STA_SCAN_RESULT || type == INIC_MSG_STA_SCAN_DONE ||
+	     type == INIC_MSG_AP_DATA || type == INIC_MSG_STA_DATA))
+		inic_cfg_rx_msg(type, p + sizeof(struct inic_frame_hdr), plen,
+				flags, seq);
 
 	copy = alloc_skb(total, GFP_ATOMIC);
 	if (!copy) {
@@ -460,6 +490,8 @@ out:
 	consume_skb(skb);
 	return NET_RX_SUCCESS;
 }
+
+#include "inic_cfg80211.inc"
 
 static ssize_t inic_read(struct file *file, char __user *buf,
 			 size_t count, loff_t *ppos)
@@ -1072,6 +1104,7 @@ static int inic_upload_eeprom(void)
 
 static void inic_fail_cleanup(void)
 {
+	inic_cfg_exit();
 	if (sta_dev) {
 		unregister_netdev(sta_dev);
 		sta_dev = NULL;
@@ -1088,7 +1121,9 @@ static void inic_fail_cleanup(void)
 		boot_gpio_owned = false;
 	}
 	if (inic_dev && inic_dev_mtu_saved >= 0) {
+		rtnl_lock();
 		dev_set_mtu(inic_dev, inic_dev_mtu_saved);
+		rtnl_unlock();
 		inic_dev_mtu_saved = -1;
 	}
 	dev_put(inic_dev);
@@ -1111,11 +1146,13 @@ static int __init inic_dbg_init(void)
 	if (inic_dev->mtu < INIC_IF_MTU) {
 		int old_mtu = inic_dev->mtu;
 
+		rtnl_lock();
 		if (dev_set_mtu(inic_dev, INIC_IF_MTU) == 0)
 			inic_dev_mtu_saved = old_mtu;
 		else
 			pr_warn("%s: could not raise %s MTU to %d\n",
 				DRV_NAME, inic_dev->name, INIC_IF_MTU);
+		rtnl_unlock();
 	}
 
 	inic_ptype.type = htons(INIC_ETHERTYPE);
@@ -1164,11 +1201,52 @@ static int __init inic_dbg_init(void)
 		inic_fail_cleanup();
 		return rc;
 	}
+	if (mcu2) {
+		rc = inic_cfg_upload_mcu2();
+		if (rc) {
+			pr_err("%s: radio1 MCU firmware upload failed: %d\n",
+			       DRV_NAME, rc);
+			inic_fail_cleanup();
+			return rc;
+		}
+	}
+	if (eeprom2) {
+		rc = inic_cfg_upload_eeprom2();
+		if (rc) {
+			pr_err("%s: radio1 EEPROM upload failed: %d\n",
+			       DRV_NAME, rc);
+			inic_fail_cleanup();
+			return rc;
+		}
+	}
+	rc = inic_cfg_init();
+	if (rc) {
+		pr_err("%s: cfg80211 init failed: %d\n", DRV_NAME, rc);
+		inic_fail_cleanup();
+		return rc;
+	}
+	if (eeprom) {
+		rc = inic_cfg_radio_init(0);
+		if (rc) {
+			pr_err("%s: radio0 init failed: %d\n", DRV_NAME, rc);
+			inic_fail_cleanup();
+			return rc;
+		}
+	}
+	if (eeprom2 && mcu2) {
+		rc = inic_cfg_radio_init(1);
+		if (rc) {
+			pr_err("%s: radio1 init failed: %d\n", DRV_NAME, rc);
+			inic_fail_cleanup();
+			return rc;
+		}
+	}
 	return 0;
 }
 
 static void __exit inic_dbg_exit(void)
 {
+	inic_cfg_exit();
 	if (sta_dev) {
 		unregister_netdev(sta_dev);
 		sta_dev = NULL;
@@ -1185,7 +1263,9 @@ static void __exit inic_dbg_exit(void)
 		boot_gpio_owned = false;
 	}
 	if (inic_dev && inic_dev_mtu_saved >= 0) {
+		rtnl_lock();
 		dev_set_mtu(inic_dev, inic_dev_mtu_saved);
+		rtnl_unlock();
 		inic_dev_mtu_saved = -1;
 	}
 	if (inic_dev)

@@ -26,10 +26,14 @@ struct inic_proto {
 	/* Station (client) hooks (optional). `radio` is -1 for auto, 0 or 1. */
 	int (*sta_start)(int radio, inic_u32 channel, const inic_u8 *ssid,
 			 inic_u32 ssid_len, const inic_u8 *pass, inic_u32 pass_len,
-			 inic_u8 bssid[6]);
+			 inic_u32 flags, inic_u8 bssid[6]);
 	int (*sta_stop)(int radio);
 	inic_u32 (*sta_status)(int radio, inic_u8 *out, inic_u32 max);
 	int (*sta_tx_eth)(int radio, const inic_u8 *eth, inic_u32 len);
+	int (*scan_start)(int radio, inic_u32 dwell_ms, const inic_u8 *ssid,
+			  inic_u32 ssid_len, const inic_u8 *channels,
+			  inic_u32 n_channels);
+	int (*scan_stop)(int radio);
 	int (*mem_read)(inic_u32 addr, void *dst, inic_u32 len);
 	int (*mem_write)(inic_u32 addr, const void *src, inic_u32 len);
 	int (*eeprom_set)(const inic_u8 *data, inic_u32 len);

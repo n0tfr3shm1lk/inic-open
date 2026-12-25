@@ -114,6 +114,7 @@ struct inic_ap {
 	inic_u8  hidden;
 	inic_u8  wpa;      /* 1 if a passphrase was configured */
 	inic_u8  wpa3;     /* 1 for WPA3-Personal (SAE + PMF) */
+	inic_u8  pmk_set;  /* 1 if pmk[] was given directly (no PBKDF2) */
 	inic_u8  ht40;     /* 1 for 40 MHz (HT40) */
 	inic_u8  ht40_minus; /* 1 if the secondary channel is below */
 	inic_u8  pass_len;
@@ -157,6 +158,14 @@ void inic_ap_init(struct inic_ap *ap, const struct inic_ap_ops *ops,
  * length. An empty passphrase keeps the AP open.
  */
 int inic_ap_set_pass(struct inic_ap *ap, const inic_u8 *pass, inic_u32 len);
+
+/*
+ * Enable WPA2-PSK (CCMP) with a 32-byte PMK computed by the host (4-way
+ * handshake offload; the PMK is used directly, without PBKDF2). Must be
+ * called after inic_ap_init and before inic_ap_start. Returns 0, or -2 for
+ * a bad length.
+ */
+int inic_ap_set_pmk(struct inic_ap *ap, const inic_u8 *pmk, inic_u32 len);
 
 /*
  * Group key rekey period in seconds; 0 selects the default (3600 s).

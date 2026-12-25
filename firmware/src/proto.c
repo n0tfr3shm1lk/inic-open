@@ -473,7 +473,10 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 			rekey_sec = inic_get_le32(pay + 120u);
 		inic_memset(bssid, 0, sizeof(bssid));
 		if (slen == 0 || slen > INIC_AP_MAX_SSID || radio == -2 ||
-		    pass_len == 0xffffffffu || (pass_len && pass_len < 8))
+		    pass_len == 0xffffffffu ||
+		    ((aflags & INIC_AP_F_PMK) ?
+		     (pass_len != 32 || (aflags & INIC_AP_F_WPA3)) :
+		     (pass_len && pass_len < 8)))
 			status = -2;
 		else
 			status = p->ap_start(radio, channel, bint, aflags,
@@ -543,7 +546,7 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 		struct inic_sta_start_rsp rsp;
 		inic_u8 bssid[6];
 		const inic_u8 *pass = 0;
-		inic_u32 channel, slen, pass_len = 0;
+		inic_u32 channel, slen, pass_len = 0, sflags = 0;
 		inic_s32 status;
 		int radio = -1;
 
@@ -561,14 +564,18 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 			    (pass_len && plen < 48u + pass_len))
 				pass_len = 0xffffffffu;
 		}
+		if (plen >= 116u)
+			sflags = inic_get_le32(pay + 112);
 		inic_memset(bssid, 0, sizeof(bssid));
 		if (slen == 0 || slen > INIC_AP_MAX_SSID || radio == -2 ||
-		    pass_len == 0xffffffffu || (pass_len && pass_len < 8))
+		    pass_len == 0xffffffffu || (sflags & ~INIC_STA_F_PMK) ||
+		    ((sflags & INIC_STA_F_PMK) ? (pass_len != 32) :
+		     (pass_len && pass_len < 8)))
 			status = -2;
 		else
 			status = p->sta_start(radio, channel, pay + 8, slen,
 					       pass_len ? pass : 0, pass_len,
-					       bssid);
+					       sflags, bssid);
 		inic_memset(&rsp, 0, sizeof(rsp));
 		rsp.status = status;
 		rsp.channel = channel;
@@ -590,6 +597,45 @@ int inic_proto_handle(struct inic_proto *p, const inic_u8 *frame, inic_u32 len)
 				goto err;
 		}
 		if (p->sta_stop(radio) != 0)
+			goto err;
+		return inic_proto_send(p, type, INIC_F_RSP, seq,
+				       (const void *)0, 0);
+	}
+	case INIC_MSG_STA_SCAN: {
+		struct inic_scan_start_rsp rsp;
+		const inic_u8 *ssid, *channels;
+		inic_u32 radio, dwell_ms, slen, nch;
+		inic_s32 status;
+
+		if (plen < sizeof(struct inic_scan_start_req) || !p->scan_start)
+			goto err;
+		radio = inic_get_le32(pay + 0);
+		dwell_ms = inic_get_le32(pay + 4);
+		slen = inic_get_le32(pay + 8);
+		nch = inic_get_le32(pay + 12);
+		ssid = pay + 16;
+		channels = pay + 48;
+		if (radio > 1 || slen > INIC_AP_MAX_SSID || nch == 0 ||
+		    nch > INIC_SCAN_MAX_CH ||
+		    dwell_ms > INIC_SCAN_DWELL_MAX_MS)
+			status = -2;
+		else
+			status = p->scan_start((int)radio, dwell_ms,
+					       slen ? ssid : 0, slen,
+					       channels, nch);
+		rsp.status = status;
+		inic_memcpy(payload, &rsp, sizeof(rsp));
+		return inic_proto_send(p, type,
+				       INIC_F_RSP | (status ? INIC_F_ERR : 0),
+				       seq, payload, sizeof(rsp));
+	}
+	case INIC_MSG_STA_SCAN_STOP: {
+		inic_u32 radio;
+
+		if (plen < 4u || !p->scan_stop)
+			goto err;
+		radio = inic_get_le32(pay);
+		if (radio > 1 || p->scan_stop((int)radio) != 0)
 			goto err;
 		return inic_proto_send(p, type, INIC_F_RSP, seq,
 				       (const void *)0, 0);

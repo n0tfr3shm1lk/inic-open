@@ -150,6 +150,36 @@ inicctl ping тест      # PONG
 Увага: одночасно з модулем не повинен бути завантажений вендорський
 `rt3883_iNIC` (він теж слухає `wlan`). Перед тестами `wifi down` і `rmmod`.
 
+## Сумісність із cfg80211
+
+`driver/inic_cfg80211.inc` додає до `inic_dbg` інтерфейс cfg80211 для двох
+радіо: `wlan0` (radio0, 5 ГГц) і `wlan1` (radio1, 2.4 ГГц). MLME лишається у
+прошивці; драйвер лише перекладає nl80211 у команди `AP_*`, `STA_*`,
+`STA_SCAN*` та `AP_DATA`/`STA_DATA`.
+
+Для другого радіо (RT5392L) модуль приймає параметри `eeprom2` (EEPROM radio1)
+і `mcu2` (прошивка MCU RT5392). Приклад завантаження:
+
+```sh
+insmod /tmp/inic_dbg.ko firmware=/tmp/inic-open.bin \
+    eeprom=/lib/firmware/iNIC/RT3883/iNIC_e2p.bin \
+    eeprom2=/lib/firmware/iNIC/RT3883/iNIC_e2p1.bin \
+    mcu2=/tmp/rt5392_mcu.bin
+```
+
+Драйвер збирається проти backports `cfg80211` (OpenWrt 25.12) параметром
+`BACKPORTS=...`; `cfg80211.ko` і `compat.ko` потрібно завантажити до
+`inic_dbg.ko`. Перевірено на EasyBox:
+
+- `iw dev wlan0 scan` і `iw dev wlan1 scan` повертають BSS;
+- hostapd WPA2-PSK на `wlan1` (2.4 ГГц): AP-ENABLED, підключення ноутбука,
+  DHCP 192.168.4.10, ping, `iw dev wlan1 station dump`;
+- wpa_supplicant WPA2-PSK на `wlan1` до AP ноутбука (2.4 ГГц): connected,
+  DHCP 10.42.0.x, ping.
+
+Примітки: після `reboot` файли в `/tmp` зникають; `inic_dbg.ko` збирається
+під ядро OpenWrt 25.12 і потребує `cfg80211` з backports 6.18.55.
+
 ## Завантажувач для експериментів
 
 `tools/inic_boot.c` — користувацький помічник для протоколу Boot ROM:

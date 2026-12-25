@@ -59,6 +59,7 @@ struct inic_sta {
 	inic_u32 dropped;
 	/* WPA2-PSK state (used only when pass_len is set). */
 	inic_u8 wpa;      /* 1 if a passphrase was configured */
+	inic_u8 pmk_set;  /* 1 if pmk[] was given directly (no PBKDF2) */
 	inic_u8 wpa_state; /* INIC_STA_WPA_* */
 	inic_u8 pass_len;
 	inic_u8 pass[64];
@@ -111,6 +112,13 @@ void inic_sta_init(struct inic_sta *st, const struct inic_sta_ops *ops,
  * before inic_sta_start. Returns 0, or -2 for a bad length.
  */
 int inic_sta_set_pass(struct inic_sta *st, const inic_u8 *pass, inic_u32 len);
+
+/*
+ * Enable WPA2-PSK (CCMP) with a 32-byte PMK computed by the host (4-way
+ * handshake offload). Must be called before inic_sta_start. Returns 0, or
+ * -2 for a bad length.
+ */
+int inic_sta_set_pmk(struct inic_sta *st, const inic_u8 *pmk, inic_u32 len);
 
 /* Enable the built-in DHCP client (on by default in main.c). */
 void inic_sta_set_dhcp(struct inic_sta *st, int enable);
