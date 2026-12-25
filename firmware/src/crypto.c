@@ -1450,22 +1450,97 @@ static void inv_mix_columns(inic_u8 s[16])
 	}
 }
 
+/* AES encryption T-tables; built once from sbox. */
+static inic_u32 aes_te0[256], aes_te1[256], aes_te2[256], aes_te3[256];
+static int aes_te_ready;
+
+static void aes_te_init(void)
+{
+	unsigned int i;
+
+	if (aes_te_ready)
+		return;
+	for (i = 0; i < 256; i++) {
+		inic_u8 s = sbox[i];
+		inic_u8 s2 = xtime(s);
+		inic_u32 t;
+
+		t = ((inic_u32)s2 << 24) | ((inic_u32)s << 16) |
+		    ((inic_u32)s << 8) | (inic_u32)(s2 ^ s);
+		aes_te0[i] = t;
+		aes_te1[i] = (t >> 8) | (t << 24);
+		aes_te2[i] = (t >> 16) | (t << 16);
+		aes_te3[i] = (t >> 24) | (t << 8);
+	}
+	aes_te_ready = 1;
+}
+
+static inic_u32 aes_be32(const inic_u8 *p)
+{
+	return ((inic_u32)p[0] << 24) | ((inic_u32)p[1] << 16) |
+	       ((inic_u32)p[2] << 8) | (inic_u32)p[3];
+}
+
+static void aes_put_be32(inic_u8 *p, inic_u32 v)
+{
+	p[0] = (inic_u8)(v >> 24);
+	p[1] = (inic_u8)(v >> 16);
+	p[2] = (inic_u8)(v >> 8);
+	p[3] = (inic_u8)v;
+}
+
 void inic_aes128_encrypt(const struct inic_aes *a, const inic_u8 in[16],
 			 inic_u8 out[16])
 {
-	inic_u8 s[16];
+	inic_u32 s0, s1, s2, s3, t0, t1, t2, t3;
+	const inic_u8 *rk;
 	unsigned int i;
 
-	inic_memcpy(s, in, 16);
-	add_round_key(s, a->rk);
+	aes_te_init();
+	s0 = aes_be32(in + 0) ^ aes_be32(a->rk + 0);
+	s1 = aes_be32(in + 4) ^ aes_be32(a->rk + 4);
+	s2 = aes_be32(in + 8) ^ aes_be32(a->rk + 8);
+	s3 = aes_be32(in + 12) ^ aes_be32(a->rk + 12);
 	for (i = 1; i < 10; i++) {
-		sub_shift_rows(s);
-		mix_columns(s);
-		add_round_key(s, a->rk + i * 16);
+		rk = a->rk + i * 16;
+		t0 = aes_te0[s0 >> 24] ^ aes_te1[(s1 >> 16) & 0xff] ^
+		     aes_te2[(s2 >> 8) & 0xff] ^ aes_te3[s3 & 0xff] ^
+		     aes_be32(rk + 0);
+		t1 = aes_te0[s1 >> 24] ^ aes_te1[(s2 >> 16) & 0xff] ^
+		     aes_te2[(s3 >> 8) & 0xff] ^ aes_te3[s0 & 0xff] ^
+		     aes_be32(rk + 4);
+		t2 = aes_te0[s2 >> 24] ^ aes_te1[(s3 >> 16) & 0xff] ^
+		     aes_te2[(s0 >> 8) & 0xff] ^ aes_te3[s1 & 0xff] ^
+		     aes_be32(rk + 8);
+		t3 = aes_te0[s3 >> 24] ^ aes_te1[(s0 >> 16) & 0xff] ^
+		     aes_te2[(s1 >> 8) & 0xff] ^ aes_te3[s2 & 0xff] ^
+		     aes_be32(rk + 12);
+		s0 = t0;
+		s1 = t1;
+		s2 = t2;
+		s3 = t3;
 	}
-	sub_shift_rows(s);
-	add_round_key(s, a->rk + 160);
-	inic_memcpy(out, s, 16);
+	rk = a->rk + 160;
+	t0 = ((inic_u32)sbox[s0 >> 24] << 24) |
+	     ((inic_u32)sbox[(s1 >> 16) & 0xff] << 16) |
+	     ((inic_u32)sbox[(s2 >> 8) & 0xff] << 8) |
+	     (inic_u32)sbox[s3 & 0xff];
+	t1 = ((inic_u32)sbox[s1 >> 24] << 24) |
+	     ((inic_u32)sbox[(s2 >> 16) & 0xff] << 16) |
+	     ((inic_u32)sbox[(s3 >> 8) & 0xff] << 8) |
+	     (inic_u32)sbox[s0 & 0xff];
+	t2 = ((inic_u32)sbox[s2 >> 24] << 24) |
+	     ((inic_u32)sbox[(s3 >> 16) & 0xff] << 16) |
+	     ((inic_u32)sbox[(s0 >> 8) & 0xff] << 8) |
+	     (inic_u32)sbox[s1 & 0xff];
+	t3 = ((inic_u32)sbox[s3 >> 24] << 24) |
+	     ((inic_u32)sbox[(s0 >> 16) & 0xff] << 16) |
+	     ((inic_u32)sbox[(s1 >> 8) & 0xff] << 8) |
+	     (inic_u32)sbox[s2 & 0xff];
+	aes_put_be32(out + 0, t0 ^ aes_be32(rk + 0));
+	aes_put_be32(out + 4, t1 ^ aes_be32(rk + 4));
+	aes_put_be32(out + 8, t2 ^ aes_be32(rk + 8));
+	aes_put_be32(out + 12, t3 ^ aes_be32(rk + 12));
 }
 
 void inic_aes128_decrypt(const struct inic_aes *a, const inic_u8 in[16],

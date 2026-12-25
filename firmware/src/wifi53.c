@@ -761,7 +761,7 @@ int inic_wifi53_tx(const struct inic_wifi_tx_req *req, const inic_u8 *frame,
 		word0 |= 1u << 23; /* BW_40: duplicate legacy / send HT at 40 MHz */
 	if (req->flags & INIC_WIFI_TXF_TS)
 		word0 |= 1u << 3;
-	word1 = ack | (0xffu << 8) | ((frame_len & 0x0fff) << 16) | (5u << 28);
+	word1 = ack | ((frame_len & 0x0fff) << 16) | (5u << 28);
 	wi[0] = (inic_u8)word0;
 	wi[1] = (inic_u8)(word0 >> 8);
 	wi[2] = (inic_u8)(word0 >> 16);
