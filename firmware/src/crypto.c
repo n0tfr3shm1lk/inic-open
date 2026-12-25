@@ -1618,29 +1618,47 @@ int inic_aes_wrap(const inic_u8 kek[16], const inic_u8 *in, inic_u32 inlen,
 /* ---- CCMP (AES-CCM, M=8, L=2) ----------------------------------------- */
 
 /*
- * AAD for CCMP (as mac80211 ccmp_special_blocks): masked FC, A1, A2, A3,
- * masked sequence control and (for QoS frames) the QoS control field.
- * Its length is hdrlen - 2.
+ * Offset of the QoS Control field in a data header, or 0 if not QoS Data.
+ * A4 (ToDS and FromDS) sits before the QoS Control field.
+ */
+static inic_u32 ccmp_qos_off(const inic_u8 *hdr)
+{
+	if ((hdr[0] & 0x0cu) != 0x08u || !(hdr[0] & 0x80u))
+		return 0;
+	return ((hdr[1] & 0x03u) == 0x03u) ? 30u : 24u;
+}
+
+/*
+ * AAD for CCMP, as mac80211 ccmp_gcmp_aad: masked FC (Order cleared for QoS
+ * Data), A1, A2, A3, masked sequence control, [A4], and for QoS Data the QoS
+ * Control field masked to the TID (high byte zero).
  */
 static void ccmp_aad_build(const inic_u8 *hdr, inic_u32 hdrlen, inic_u8 *aad,
 			   inic_u32 *aad_len)
 {
 	inic_u8 fc0 = (inic_u8)(hdr[0] & ~0x70u); /* clear subtype b4..b6 */
 	inic_u8 fc1 = (inic_u8)((hdr[1] & ~0x38u) | 0x40u); /* set Protected */
-	inic_u32 n = 0;
+	inic_u32 n = 0, qoff = ccmp_qos_off(hdr);
 	inic_u32 i;
 
+	(void)hdrlen;
+	if (qoff)
+		fc1 &= (inic_u8)~0x80u; /* Order bit is not in AAD */
 	aad[n++] = fc0;
 	aad[n++] = fc1;
 	for (i = 0; i < 18; i++)
 		aad[n++] = hdr[4 + i];
 	aad[n++] = (inic_u8)(hdr[22] & 0x0f);
 	aad[n++] = 0;
-	if (hdrlen > 24) {
-		aad[n++] = hdr[24]; /* QoS control low byte (TID) */
-		aad[n++] = hdr[25];
+	if ((hdr[1] & 0x03u) == 0x03u) {
+		for (i = 0; i < 6; i++)
+			aad[n++] = hdr[24 + i]; /* A4 */
 	}
-	*aad_len = n; /* 22 non-QoS, 24 QoS */
+	if (qoff) {
+		aad[n++] = (inic_u8)(hdr[qoff] & 0x0fu); /* TID only */
+		aad[n++] = 0;
+	}
+	*aad_len = n; /* 22/24 without A4, 28/32 with A4 */
 }
 
 /* CCM with M=8 (MIC) and L=2; aad_len <= 30. */
@@ -1739,7 +1757,9 @@ int inic_ccmp_encrypt(const inic_u8 tk[16], const inic_u8 pn[6],
 	inic_memset(aad, 0, sizeof(aad));
 	{
 		/* Nonce priority byte includes QoS TID for QoS data. */
-		qos_tid = (hdrlen > 24) ? (inic_u8)(hdr[24] & 0x0f) : 0;
+		inic_u32 qoff = ccmp_qos_off(hdr);
+
+		qos_tid = qoff ? (inic_u8)(hdr[qoff] & 0x0f) : 0;
 	}
 	inic_aes128_set_enc(&aes, tk);
 	ccmp_nonce(hdr, pn, nonce);
@@ -1779,7 +1799,11 @@ int inic_ccmp_decrypt(const inic_u8 tk[16], const inic_u8 pn[6],
 	len = inlen - 8;
 	inic_aes128_set_enc(&aes, tk);
 	ccmp_nonce(hdr, pn, nonce);
-	nonce[0] = (hdrlen > 24) ? (inic_u8)(hdr[24] & 0x0f) : qos_tid;
+	{
+		inic_u32 qoff = ccmp_qos_off(hdr);
+
+		nonce[0] = qoff ? (inic_u8)(hdr[qoff] & 0x0f) : qos_tid;
+	}
 	inic_memset(aad, 0, sizeof(aad));
 	ccmp_aad_build(hdr, hdrlen, aad, &aad_len);
 

@@ -146,6 +146,94 @@ int main(void)
 			return 14;
 	}
 
+	/*
+	 * QoS and 4-address AAD rules, matching mac80211 ccmp_gcmp_aad.
+	 * Vectors generated with pycryptodome using the mac80211 masks:
+	 * QC masked to TID, QC high byte zero, Order bit cleared for QoS Data,
+	 * A4 included in AAD, TID read from QC at offset 30 with A4.
+	 */
+	{
+		unsigned char hdr[32], pn[6], enc[96], dec[96];
+		unsigned char tk[16];
+		unsigned int n;
+		const unsigned char aa[6] = { 2, 0, 0, 0, 0, 1 };
+		const unsigned char sa[6] = { 0, 0x11, 0x22, 0x33, 0x44, 0x55 };
+		const unsigned char a4[6] = { 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb };
+		const unsigned char plain[25] =
+			"\xaa\xaa\x03\x00\x00\x00\x08\x00qos-ccmp-frame!!";
+
+		puthex(tk, "000102030405060708090a0b0c0d0e0f");
+		puthex(pn, "000000000001");
+
+		/* QoS Data FromDS, QC No-Ack 0x0025, Retry+PM set. */
+		memset(hdr, 0, sizeof(hdr));
+		hdr[0] = 0x88;
+		hdr[1] = 0x02 | 0x08 | 0x10;
+		memcpy(hdr + 4, aa, 6);
+		memcpy(hdr + 10, sa, 6);
+		memcpy(hdr + 16, aa, 6);
+		hdr[22] = 0x35;
+		hdr[24] = 0x25;
+		if (inic_ccmp_encrypt(tk, pn, hdr, 26, 0, plain, 24, enc) != 0)
+			return 30;
+		if (!hexeq(enc, "04e217e95f99b7020287becddc3fcf81"
+				"05fa2e81ce911061a8b382f8a94c5bc3", 32))
+			return 31;
+
+		/* QoS Data, QC 0x0005, Order bit set with HT control. */
+		memset(hdr, 0, sizeof(hdr));
+		hdr[0] = 0x88;
+		hdr[1] = 0x02 | 0x80;
+		memcpy(hdr + 4, aa, 6);
+		memcpy(hdr + 10, sa, 6);
+		memcpy(hdr + 16, aa, 6);
+		hdr[24] = 0x05;
+		hdr[26] = 0xde; hdr[27] = 0xad; hdr[28] = 0xbe; hdr[29] = 0xef;
+		if (inic_ccmp_encrypt(tk, pn, hdr, 30, 0, plain, 24, enc) != 0)
+			return 32;
+		if (!hexeq(enc, "04e217e95f99b7020287becddc3fcf81"
+				"05fa2e81ce9110614805ec1f9f27c572", 32))
+			return 33;
+
+		/* QoS Data 4-address: A4 in AAD, QC at 30 = 0x0167. */
+		memset(hdr, 0, sizeof(hdr));
+		hdr[0] = 0x88;
+		hdr[1] = 0x03;
+		memcpy(hdr + 4, aa, 6);
+		memcpy(hdr + 10, sa, 6);
+		memcpy(hdr + 16, aa, 6);
+		memcpy(hdr + 24, a4, 6);
+		hdr[30] = 0x67;
+		hdr[31] = 0x01;
+		if (inic_ccmp_encrypt(tk, pn, hdr, 32, 0, plain, 24, enc) != 0)
+			return 34;
+		if (!hexeq(enc, "31093895c116979bcae141f99f6756ce"
+				"a73ebc75320fceb08c15df6aaf3fc28c", 32))
+			return 35;
+		if (inic_ccmp_decrypt(tk, pn, hdr, 32, 0, enc, 32, dec,
+				      &n) != 0 || n != 24 ||
+		    memcmp(dec, plain, 24) != 0)
+			return 36;
+
+		/* Non-QoS 4-address: A4 in AAD, no QC, TID 0. */
+		memset(hdr, 0, sizeof(hdr));
+		hdr[0] = 0x08;
+		hdr[1] = 0x03;
+		memcpy(hdr + 4, aa, 6);
+		memcpy(hdr + 10, sa, 6);
+		memcpy(hdr + 16, aa, 6);
+		memcpy(hdr + 24, a4, 6);
+		if (inic_ccmp_encrypt(tk, pn, hdr, 30, 0, plain, 24, enc) != 0)
+			return 37;
+		if (!hexeq(enc, "f9376d0e637a2aa397c0089c5e964aac"
+				"9bd007cd860c35fd2825888e9e3d541a", 32))
+			return 38;
+		if (inic_ccmp_decrypt(tk, pn, hdr, 30, 0, enc, 32, dec,
+				      &n) != 0 || n != 24 ||
+		    memcmp(dec, plain, 24) != 0)
+			return 39;
+	}
+
 	/* AES-128-CMAC (RFC 4493 examples). */
 	{
 		static const unsigned char cmac_in[64] = {
