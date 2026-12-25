@@ -136,10 +136,14 @@ static inic_u8 *put_rsn_ie(const struct inic_ap *ap, inic_u8 *p)
 	return put_ie(p, EID_RSN, rsn_ie_ccmp_psk, sizeof(rsn_ie_ccmp_psk));
 }
 
-/* WMM Parameter Element: QoS is required for 802.11n (HT) on Linux. */
+/*
+ * WMM Parameter Element: QoS is required for 802.11n (HT) on Linux.
+ * QoS Info = 0: U-APSD is not implemented, so stations must use legacy
+ * power save (PS-Poll), which the AP supports.
+ */
 static const inic_u8 wmm_ie[] = {
 	0x00, 0x50, 0xf2, 0x02,             /* OUI, type 2 (WMM) */
-	0x01, 0x01, 0x80, 0x00,             /* subtype 1, version 1, QoS info */
+	0x01, 0x01, 0x00, 0x00,             /* subtype 1, version 1, QoS info */
 	0x03, 0xa4, 0x00, 0x00,             /* AC_BE */
 	0x27, 0xa4, 0x00, 0x00,             /* AC_BK */
 	0x42, 0x43, 0x5e, 0x00,             /* AC_VI */

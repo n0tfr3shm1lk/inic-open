@@ -239,7 +239,8 @@ struct inic_ap_sta_info { u8 mac[6]; u16 aid; u32 state; u32 rx_frames; u32 tx_f
 період групового rekey у секундах (0 = 3600, максимум 86400).
 Прапорці `INIC_AP_F_HT40`/`INIC_AP_F_HT40_MINUS` (`ht40`/`ht40-` у `inicctl`)
 вмикають 40 МГц (додатковий канал +4 або −4): HT Capabilities/Operation IE,
-QoS Data і HT MCS7 для даних.
+WMM Parameter Element (QoS Info = 0, без U-APSD), QoS Data і HT MCS7 для
+даних.
 
 Порядок запуску: `EEPROM` (MAC) -> `WIFI_INIT` -> `AP_START`. `AP_START` сам
 викликає вибір каналу. Поки AP запущена, прошивка сама вичитує кільце RX, тож

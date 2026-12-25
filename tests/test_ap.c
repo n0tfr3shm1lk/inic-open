@@ -1053,7 +1053,7 @@ static void test_ht40(void)
 	CHECK(ie && l == 22 && ie[0] == 36 && ie[1] == 0x05);
 	ie = find_ie(beacon + 36, beacon_len - 36, 221, &l);
 	CHECK(ie && l == 24 && ie[0] == 0x00 && ie[1] == 0x50 && ie[2] == 0xf2 &&
-	      ie[3] == 0x02 && ie[4] == 0x01);
+	      ie[3] == 0x02 && ie[4] == 0x01 && ie[6] == 0x00); /* no U-APSD */
 
 	/* 2.4 GHz HT40 below: secondary channel offset 3. */
 	start_ap(6, INIC_AP_F_HT40_MINUS);
